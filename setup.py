@@ -38,6 +38,7 @@ import os
 import platform
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -70,6 +71,7 @@ ADDON_REF = "c59435e8f7c72eb7c2672f12f773005bdc514b96"  # tested with app 2.39.0
 
 ROBOTICS_REPO = "google-deepmind/robotics-antigravity-plugin"
 ROBOTICS_REF = "main"
+SETUP_REPO_RAW = "https://raw.githubusercontent.com/sarthakjain08/Physical-ai-workshop-setup/main"
 MUJOCO_REPO = "google-deepmind/mujoco"
 MUJOCO_SKILLS = ["accelerated", "gui", "parity", "python", "rendering", "spec_editing", "studio", "deformables"]
 
@@ -152,7 +154,7 @@ def retrying(fn, attempts=4):
     for i in range(attempts):
         try:
             return fn()
-        except (OSError, urllib.error.URLError) as e:  # URLError, timeouts, SSL hiccups, resets
+        except (OSError, urllib.error.URLError, subprocess.CalledProcessError) as e:  # network hiccups
             if isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 429:
                 raise
             if i == attempts - 1:
@@ -160,10 +162,44 @@ def retrying(fn, attempts=4):
             time.sleep(2 * (i + 1))
 
 
+_USE_CURL = False  # set when Python cannot verify HTTPS certificates (e.g. python.org Python on macOS)
+
+
+def _is_cert_error(e):
+    reason = getattr(e, "reason", e)
+    return isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(e)
+
+
+def _curl(url, dest=None):
+    """Download with the system curl (uses the OS certificate store)."""
+    cmd = ["curl", "-fsSL", "--retry", "3", "-A", USER_AGENT, url]
+    if dest:
+        subprocess.run(cmd + ["-o", str(dest)], check=True)
+        return None
+    return subprocess.run(cmd, check=True, capture_output=True).stdout
+
+
+def _urlopen(url, timeout):
+    global _USE_CURL
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.URLError as e:
+        if _is_cert_error(e) and shutil.which("curl"):
+            warn("Python cannot verify HTTPS certificates here; downloading with curl instead.")
+            _USE_CURL = True
+            return None
+        raise
+
+
 def fetch(url, timeout=60):
     def once():
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        if _USE_CURL:
+            return _curl(url)
+        r = _urlopen(url, timeout)
+        if r is None:
+            return _curl(url)
+        with r:
             return r.read()
     return retrying(once)
 
@@ -178,35 +214,43 @@ def _download_once(url, dest, expected_size=None, sha256=None):
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    h = hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
-        done = 0
-        last = 0.0
-        while True:
-            chunk = r.read(1024 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
-            h.update(chunk)
-            done += len(chunk)
-            now = time.time()
-            if total and now - last > 0.5 and sys.stdout.isatty():
-                last = now
-                print(f"\r    downloading {dest.name}: {done * 100 // total:3d}% "
-                      f"({done // 1048576} / {total // 1048576} MB)", end="", flush=True)
-    print(f"\r    downloaded {dest.name} ({done // 1048576} MB)                              ", flush=True)
+    total = 0
+    r = None if _USE_CURL else _urlopen(url, 120)
+    if r is None:  # curl fallback
+        say(f"    downloading {dest.name} ...")
+        _curl(url, tmp)
+    else:
+        with r, open(tmp, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            last = 0.0
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                now = time.time()
+                if total and now - last > 0.5 and sys.stdout.isatty():
+                    last = now
+                    print(f"\r    downloading {dest.name}: {done * 100 // total:3d}% "
+                          f"({done // 1048576} / {total // 1048576} MB)", end="", flush=True)
     size = tmp.stat().st_size
+    print(f"\r    downloaded {dest.name} ({size // 1048576} MB)                              ", flush=True)
     if total and size != total:
         tmp.unlink()
         raise IncompleteDownload(f"Download of {url} was incomplete ({size} of {total} bytes).")
     if expected_size and size != expected_size:
         tmp.unlink()
         raise SetupError(f"Downloaded file has an unexpected size: {url}")
-    if sha256 and h.hexdigest() != sha256:
-        tmp.unlink()
-        raise SetupError(f"Checksum mismatch for {url}. The download may be corrupted; run setup again.")
+    if sha256:
+        h = hashlib.sha256()
+        with open(tmp, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        if h.hexdigest() != sha256:
+            tmp.unlink()
+            raise SetupError(f"Checksum mismatch for {url}. The download may be corrupted; run setup again.")
     os.replace(tmp, dest)
     return dest
 
@@ -376,24 +420,44 @@ def uv_candidates():
     return [d / n for d in dirs for n in names]
 
 
+UV_TARGETS = {
+    ("linux", "x64"): "x86_64-unknown-linux-gnu", ("linux", "arm64"): "aarch64-unknown-linux-gnu",
+    ("darwin", "x64"): "x86_64-apple-darwin", ("darwin", "arm64"): "aarch64-apple-darwin",
+    ("windows", "x64"): "x86_64-pc-windows-msvc", ("windows", "arm64"): "aarch64-pc-windows-msvc",
+}
+
+
 def ensure_uv():
+    """Install uv from its official GitHub release (checksum-verified); needs no curl or wget."""
     step("uv (runs the Python code that the Robotics skills generate)")
     found = shutil.which("uv") or next((str(c) for c in uv_candidates() if c.exists()), None)
     if found:
         ok(f"uv already installed: {found}")
         return Path(found)
+    target = UV_TARGETS[os_arch()]
+    name = f"uv-{target}.{'zip' if IS_WIN else 'tar.gz'}"
+    base = "https://github.com/astral-sh/uv/releases/latest/download/"
+    sha = fetch(base + name + ".sha256").decode().split()[0]
+    bin_dir = HOME / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
+        archive = download(base + name, Path(tmp) / name, sha256=sha)
+        out = Path(tmp) / "x"
         if IS_WIN:
-            script = download("https://astral.sh/uv/install.ps1", Path(tmp) / "install.ps1")
-            run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script])
+            safe_extract_zip(Path(archive).read_bytes(), out)
         else:
-            script = download("https://astral.sh/uv/install.sh", Path(tmp) / "install.sh")
-            run(["sh", script])
-    found = shutil.which("uv") or next((str(c) for c in uv_candidates() if c.exists()), None)
-    if not found:
-        raise SetupError("uv installation finished but uv was not found.")
-    ok(f"uv installed: {found}")
-    return Path(found)
+            safe_extract_tar(archive, out)
+        for exe in ("uv", "uvx"):
+            exe = exe + (".exe" if IS_WIN else "")
+            src = next(out.rglob(exe), None)
+            if src:
+                shutil.copyfile(src, bin_dir / exe)
+                (bin_dir / exe).chmod(0o755)
+    uv = bin_dir / ("uv.exe" if IS_WIN else "uv")
+    if not uv.exists() or subprocess.run([str(uv), "--version"], capture_output=True).returncode != 0:
+        raise SetupError("uv was downloaded but does not run on this computer.")
+    ok(f"uv installed: {uv}")
+    return uv
 
 
 # --------------------------------------------------------------------------------------
@@ -650,27 +714,18 @@ def ensure_app(args, system, arch):
     return res
 
 
-def linux_sandbox_check(app_root):
-    """Ubuntu 23.10+ blocks Chromium's user-namespace sandbox for unconfined apps."""
+def sandbox_needs_fix(app_root):
+    """Ubuntu 23.10+ blocks Chromium's user-namespace sandbox for unconfined apps; Antigravity's
+    chrome-sandbox helper must then be owned by root. Returns the helper's path if it needs that."""
     try:
         restricted = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").read_text().strip() == "1"
     except OSError:
         restricted = False
-    sandbox = app_root / "chrome-sandbox"
+    sandbox = Path(app_root) / "chrome-sandbox"
     if not restricted or not sandbox.exists():
-        return
+        return None
     st = sandbox.stat()
-    if st.st_uid == 0 and st.st_mode & stat.S_ISUID:
-        return
-    warn("This Linux restricts unprivileged sandboxes (Ubuntu 23.10+). Antigravity needs its")
-    warn("chrome-sandbox helper to be owned by root. Asking for your password once (sudo):")
-    try:
-        run(["sudo", "chown", "root:root", sandbox])
-        run(["sudo", "chmod", "4755", sandbox])
-        ok("Sandbox helper configured")
-    except SetupError:
-        warn(f"Could not configure it. If Antigravity does not start, run:\n"
-             f"      sudo chown root:root '{sandbox}' && sudo chmod 4755 '{sandbox}'")
+    return None if (st.st_uid == 0 and st.st_mode & stat.S_ISUID) else sandbox
 
 
 # --------------------------------------------------------------------------------------
@@ -781,6 +836,327 @@ def add_mujoco_skills(skills_dir):
 
 
 # --------------------------------------------------------------------------------------
+# System requirements: everything the app and the Robotics skills use at run time
+# --------------------------------------------------------------------------------------
+MIN_FREE_GB = 3
+CAMERA_RULE_FILE = "/etc/udev/rules.d/70-camera-tune.rules"
+NOTES = []  # things the user must do after setup (shown in the final summary)
+
+# Libraries the Electron app needs on Linux, by package manager. "a|b" = first one available.
+APT_APP_LIBS = [
+    "libnss3", "libnspr4", "libatk1.0-0t64|libatk1.0-0", "libatk-bridge2.0-0t64|libatk-bridge2.0-0",
+    "libcups2t64|libcups2", "libdrm2", "libgbm1", "libgtk-3-0t64|libgtk-3-0", "libasound2t64|libasound2",
+    "libxkbcommon0", "libxcomposite1", "libxdamage1", "libxrandr2", "libxfixes3", "libpango-1.0-0",
+    "libcairo2", "libx11-xcb1", "libxss1", "libsecret-1-0", "xdg-utils",
+]
+PACMAN_APP_LIBS = ["nss", "gtk3", "alsa-lib", "libxkbcommon", "libxcomposite", "libxdamage", "libxrandr",
+                   "libcups", "mesa", "at-spi2-core", "libsecret", "xdg-utils"]
+# Tools the Robotics skills call: git (clones robot / RL repos), ffmpeg (videos),
+# OpenGL/EGL (MuJoCo rendering, including off-screen), curl; v4l-utils for camera tuning.
+LINUX_TOOL_PKGS = {
+    "apt": {"git": ["git"], "ffmpeg": ["ffmpeg"], "curl": ["curl"], "v4l2-ctl": ["v4l-utils"],
+            "GL": ["libgl1"], "EGL": ["libegl1"]},
+    "dnf": {"git": ["git"], "ffmpeg": ["ffmpeg-free"], "curl": ["curl"], "v4l2-ctl": ["v4l-utils"],
+            "GL": ["mesa-libGL"], "EGL": ["mesa-libEGL"]},
+    "pacman": {"git": ["git"], "ffmpeg": ["ffmpeg"], "curl": ["curl"], "v4l2-ctl": ["v4l-utils"],
+               "GL": ["mesa"], "EGL": ["mesa"]},
+    "zypper": {"git": ["git"], "ffmpeg": ["ffmpeg"], "curl": ["curl"], "v4l2-ctl": ["v4l-utils"],
+               "GL": ["Mesa-libGL1"], "EGL": ["Mesa-libEGL1"]},
+}
+
+
+def check_https(args):
+    """Make sure secure downloads work before starting (needs the OS certificate store)."""
+    step("Checking the internet connection")
+    test_url = NODE_DIST + "SHASUMS256.txt"
+    req = urllib.request.Request(test_url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=30):
+            pass
+        ok("Internet connection works")
+        return
+    except urllib.error.URLError as e:
+        if not _is_cert_error(e):
+            raise SetupError(f"Cannot reach the internet ({getattr(e, 'reason', e)}). "
+                             "Check your connection and run setup again.")
+    # Certificates are missing or unusable.
+    if shutil.which("curl") and subprocess.run(["curl", "-fsS", "-o", os.devnull, test_url]).returncode == 0:
+        global _USE_CURL
+        _USE_CURL = True
+        ok("Internet connection works (using curl for downloads)")
+        return
+    if IS_LINUX and linux_package_manager():
+        pm = linux_package_manager()
+        cmd = " && ".join(install_commands(pm, ["ca-certificates"])[1:]).replace("apt-get", "sudo apt-get")
+        raise SetupError("Your system is missing the security certificates needed for secure downloads.\n"
+                         f"        Run this command, then run setup again:\n\n            {cmd}\n")
+    if IS_MAC:
+        raise SetupError("Python cannot verify secure downloads. If you installed Python from python.org, "
+                         "open Applications > Python 3.x and double-click 'Install Certificates.command', "
+                         "then run setup again.")
+    raise SetupError("Secure downloads do not work on this computer (missing security certificates). "
+                     "Install your system's 'ca-certificates' package and run setup again.")
+
+
+def check_disk_space(tools):
+    step("Checking free disk space")
+    for d in {Path(tools), Path(tempfile.gettempdir()), HOME}:
+        free = shutil.disk_usage(str(d)).free / 1024 ** 3
+        if free < MIN_FREE_GB:
+            raise SetupError(f"Only {free:.1f} GB free on the drive with {d}; setup needs {MIN_FREE_GB} GB. "
+                             "Free up some space and run setup again.")
+    ok(f"Enough free space (needs {MIN_FREE_GB} GB)")
+
+
+def linux_package_manager():
+    for pm in ("apt", "dnf", "pacman", "zypper"):
+        if shutil.which("apt-get" if pm == "apt" else pm):
+            return pm
+    return None
+
+
+def apt_pick(alternatives):
+    """For 'a|b' return the first package name apt can install, or None."""
+    for name in alternatives.split("|"):
+        out = subprocess.run(["apt-cache", "policy", name], capture_output=True, text=True).stdout
+        if "Candidate:" in out and "Candidate: (none)" not in out:
+            return name
+    return None
+
+
+def missing_app_libs(app_root):
+    binary = Path(app_root) / "antigravity"
+    if not binary.exists() or not shutil.which("ldd"):
+        return []
+    out = subprocess.run(["ldd", str(binary)], capture_output=True, text=True).stdout
+    return sorted({line.split()[0] for line in out.splitlines() if "not found" in line})
+
+
+def find_lib(name):
+    import ctypes.util  # noqa: PLC0415
+    return ctypes.util.find_library(name)
+
+
+SERIAL_RULE_FILE = "/etc/udev/rules.d/70-usb-serial-access.rules"
+SERIAL_RULE = ("# Physical AI workshop setup: the person logged in at this computer may use USB serial\n"
+               "# devices (robot arms such as the SO-101), the same way Ubuntu already handles cameras.\n"
+               'SUBSYSTEM=="tty", KERNEL=="ttyACM[0-9]*|ttyUSB[0-9]*", TAG+="uaccess"\n')
+
+
+def install_commands(pm, packages):
+    q = " ".join(packages)
+    return {
+        "apt": ["export DEBIAN_FRONTEND=noninteractive",
+                "apt-get update || true",  # a broken third-party source must not stop us
+                f"apt-get install -y --no-install-recommends {q}"],
+        "dnf": [f"dnf install -y {q}"],
+        "pacman": [f"pacman -S --needed --noconfirm {q}"],
+        "zypper": [f"zypper --non-interactive install {q}"],
+    }[pm]
+
+
+ADMIN = {"reasons": [], "commands": [], "app_blocked": False, "camera_rule": False}
+FINISH_SCRIPT_NAME = "finish-setup.sh"
+
+
+def queue_admin(reasons, commands, app_blocked=False):
+    """Setup never asks for a password. Steps that need administrator rights are collected
+    into one small script; at the end the user gets a single command to run it themselves."""
+    ADMIN["reasons"] += reasons
+    ADMIN["commands"] += commands
+    ADMIN["app_blocked"] = ADMIN["app_blocked"] or app_blocked
+
+
+def write_finish_script(tools):
+    lines = ["#!/bin/sh",
+             "# Finishes the Physical AI workshop setup. Written by setup.py; run it with:",
+             f"#     sudo sh {tools / FINISH_SCRIPT_NAME}",
+             "# It only does the following:"]
+    lines += [f"#   - {r}" for r in ADMIN["reasons"]]
+    lines += ["set -e", ""]
+    if any("/etc/udev/rules.d" in c for c in ADMIN["commands"]):
+        lines.append("mkdir -p /etc/udev/rules.d")
+    lines += ADMIN["commands"]
+    if ADMIN["camera_rule"]:
+        lines += ["# Tune cameras that are already plugged in (runs in your own session, not as root).",
+                  "udevadm trigger --action=add --subsystem-match=video4linux || true"]
+    lines += ["", 'echo "Done. The Physical AI workshop setup is complete."', ""]
+    path = tools / FINISH_SCRIPT_NAME
+    path.write_text("\n".join(lines))
+    path.chmod(0o644)
+    return path
+
+
+def linux_checks():
+    libc, ver = platform.libc_ver()
+    if libc == "glibc" and ver and tuple(int(x) for x in ver.split(".")[:2]) < (2, 28):
+        raise SetupError(f"This Linux is too old (glibc {ver}); Antigravity needs glibc 2.28 or newer "
+                         "(Ubuntu 20.04+, Debian 10+, Fedora 36+).")
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        warn("No desktop session detected. Antigravity is a desktop app: run it from a graphical login.")
+
+
+def serial_access_ok():
+    """True if this user can already open USB serial ports (robot arms)."""
+    import grp  # noqa: PLC0415
+    names = set()
+    for gid in os.getgroups():
+        try:
+            names.add(grp.getgrgid(gid).gr_name)
+        except KeyError:
+            pass
+    if names & {"dialout", "uucp"}:
+        return True
+    try:
+        return Path(SERIAL_RULE_FILE).read_text() == SERIAL_RULE
+    except OSError:
+        return False
+
+
+def linux_admin_step(args, app_root, camera_rule):
+    """Everything that needs root, collected so the user is asked for a password at most once."""
+    step("System check")
+    linux_checks()
+    pm = linux_package_manager()
+    reasons, commands, packages, missing = [], [], [], []
+
+    missing_libs = missing_app_libs(app_root) if app_root else []
+    if missing_libs:
+        missing.append(f"libraries Antigravity needs ({len(missing_libs)})")
+        if pm == "apt":
+            packages += [p for p in (apt_pick(a) for a in APT_APP_LIBS) if p]
+        elif pm == "dnf":
+            packages += [f"{lib}()(64bit)" for lib in missing_libs]
+        elif pm == "pacman":
+            packages += PACMAN_APP_LIBS
+    tools = LINUX_TOOL_PKGS.get(pm, {})
+    # Only what is really required: git (skills download robot code with it). ffmpeg is optional
+    # (videos use the PyAV encoder that uv installs), so it is not installed here.
+    wanted_tools = [("git", "git")]
+    if camera_rule:
+        wanted_tools.append(("v4l2-ctl", "v4l-utils"))
+    for exe, label in wanted_tools:
+        if not shutil.which(exe):
+            missing.append(label)
+            packages += tools.get(exe, [])
+    for lib in ("GL", "EGL"):
+        if not find_lib(lib):
+            missing.append(f"{lib} graphics library")
+            packages += tools.get(lib, [])
+    packages = list(dict.fromkeys(packages))
+    if missing and not pm:
+        problem("Please install these with your package manager: " + ", ".join(missing))
+    elif packages:
+        reasons.append("install from your system's official software sources: " + ", ".join(missing))
+        commands += install_commands(pm, packages)
+
+    rules_changed = False
+    if args.robot_arm and not serial_access_ok():
+        reasons.append("let you use USB robot arms right away, without logging out "
+                       f"(adds {SERIAL_RULE_FILE})")
+        commands.append(f"cat > {SERIAL_RULE_FILE} <<'RULE_EOF'\n{SERIAL_RULE}RULE_EOF")
+        rules_changed = True
+    if camera_rule:
+        try:
+            current = Path(CAMERA_RULE_FILE).read_text()
+        except OSError:
+            current = ""
+        if current != camera_rule:
+            reasons.append(f"tune cameras automatically when they are plugged in (adds {CAMERA_RULE_FILE})")
+            commands.append(f"cat > {CAMERA_RULE_FILE} <<'RULE_EOF'\n{camera_rule}RULE_EOF")
+            ADMIN["camera_rule"] = True
+            rules_changed = True
+    if rules_changed:
+        commands.append("udevadm control --reload-rules || true")
+    if any(SERIAL_RULE_FILE in c for c in commands):
+        commands.append("udevadm trigger --action=change --subsystem-match=tty || true")
+
+    sandbox = sandbox_needs_fix(app_root) if app_root else None
+    if sandbox:
+        reasons.append("let Antigravity's security sandbox work on this Linux version")
+        commands.append(f"chown root:root '{sandbox}' && chmod 4755 '{sandbox}'")
+
+    if not commands:
+        ok("Everything needed is already in place")
+        return
+    for r in reasons:
+        say(f"    Needs administrator rights: {r}")
+    say("    (You'll get one command to run for this at the end. Setup itself never asks for a password.)")
+    queue_admin(reasons, commands, app_blocked=bool(missing_libs or sandbox))
+
+
+def windows_refresh_path():
+    import winreg  # noqa: PLC0415
+    parts = []
+    for root, sub in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                      (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(root, sub) as k:
+                parts.append(os.path.expandvars(winreg.QueryValueEx(k, "Path")[0]))
+        except OSError:
+            pass
+    if parts:
+        os.environ["PATH"] = ";".join(parts + [os.environ.get("PATH", "")])
+
+
+def windows_requirements(args):
+    step("System requirements (Windows)")
+    wanted = []
+    if not shutil.which("git"):
+        wanted.append(("Git.Git", "Git"))
+    if not wanted:
+        ok("Git is present")
+        return
+    if not shutil.which("winget"):
+        problem("Please install " + " and ".join(n for _, n in wanted)
+                + ": https://git-scm.com/download/win "
+                "(or update 'App Installer' from the Microsoft Store to get winget, then run setup again)")
+        return
+    for pkg, name in wanted:
+        say(f"    Installing {name} ...")
+        res = subprocess.run(["winget", "install", "--id", pkg, "-e", "--silent", "--scope", "user",
+                              "--accept-package-agreements", "--accept-source-agreements"])
+        if res.returncode != 0:  # some packages only offer a machine-wide installer
+            res = subprocess.run(["winget", "install", "--id", pkg, "-e", "--silent",
+                                  "--accept-package-agreements", "--accept-source-agreements"])
+        windows_refresh_path()
+        exe = "git" if pkg == "Git.Git" else "ffmpeg"
+        if shutil.which(exe) or res.returncode == 0:
+            ok(f"{name} installed")
+        else:
+            problem(f"Could not install {name}. Install it from winget or its website and run setup again.")
+
+
+def mac_requirements(args):
+    step("System requirements (macOS)")
+    if subprocess.run(["xcode-select", "-p"], capture_output=True).returncode != 0:
+        say("    Apple's Command Line Tools (includes git) are missing; opening their installer...")
+        subprocess.run(["xcode-select", "--install"], capture_output=True)
+        problem("Finish installing Apple's Command Line Tools in the window that opened, then run setup again")
+    else:
+        ok("git (Command Line Tools) is present")
+    if shutil.which("ffmpeg"):
+        ok("ffmpeg is present")
+    elif shutil.which("brew"):
+        if run(["brew", "install", "ffmpeg"], check=False).returncode == 0:
+            ok("ffmpeg installed")
+        else:
+            warn("Could not install ffmpeg; video export will use the built-in encoder instead.")
+    else:
+        warn("ffmpeg not found (optional: video export uses a built-in encoder). "
+             "To add it, install Homebrew (https://brew.sh) and run:  brew install ffmpeg")
+
+
+def system_requirements(args, resources, camera_rule=None):
+    if IS_LINUX:
+        linux_admin_step(args, resources.parent if resources else None, camera_rule)
+    elif IS_WIN:
+        windows_requirements(args)
+    elif IS_MAC:
+        mac_requirements(args)
+
+
+# --------------------------------------------------------------------------------------
 # PATH for the app's runtime (sidecar needs `node`, skills need `uv`)
 # --------------------------------------------------------------------------------------
 def windows_add_user_path(dirs):
@@ -824,6 +1200,143 @@ def expose_runtime_tools(node, uv):
         else:
             warn("Antigravity's MuJoCo Studio sidecar needs `node`. Install Node.js 22 from "
                  "https://nodejs.org (the macOS installer) if the sidecar does not start.")
+
+
+
+# --------------------------------------------------------------------------------------
+# Cameras (Linux): auto-tune USB cameras for robot vision and re-apply on plug-in
+# --------------------------------------------------------------------------------------
+def _plugin_cameras(py, env):
+    """{device: (name, has_profile)} for plug-in USB cameras (built-in laptop cameras excluded)."""
+    out = subprocess.run(py + ["list"], env=env, capture_output=True, text=True).stdout
+    cams = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if line.startswith("/dev/video") and "[plug-in]" in line:
+            cams[parts[0]] = (" ".join(parts[2:-2]), line.endswith("profile: yes"))
+    return cams
+
+
+def _wait_for_new_camera(py, env, before, seconds=40):
+    """Poll until a plug-in camera appears that was not in `before`; return its device or None."""
+    for _ in range(seconds * 2):
+        now = _plugin_cameras(py, env)
+        new = [d for d in now if d not in before]
+        if new:
+            time.sleep(2)  # let it finish starting up
+            return new[0]
+        time.sleep(0.5)
+    return None
+
+
+def _ask(prompt):
+    try:
+        return input(f"    {prompt}").strip().lower()
+    except EOFError:
+        return ""
+
+
+def choose_cameras(args, py, env):
+    """Find the workspace camera(s), asking the user only when it is not obvious."""
+    cams = _plugin_cameras(py, env)
+    interactive = sys.stdin.isatty() and not args.yes
+    if not interactive:
+        return list(cams)
+    if not cams:
+        say("    No USB camera found.")
+        if _ask("Plug in the camera that looks at your workspace, then press Enter "
+                "(or type s and Enter to skip): ") == "s":
+            return []
+        dev = _wait_for_new_camera(py, env, set())
+        if not dev:
+            warn("No camera appeared. It will be tuned automatically whenever you plug it in.")
+            return []
+        ok(f"Found {_plugin_cameras(py, env).get(dev, ('camera',))[0]} at {dev}")
+        return [dev]
+    if len(cams) == 1:
+        return list(cams)
+    say(f"    {len(cams)} USB cameras are connected:")
+    for dev, (name, _) in cams.items():
+        say(f"      {dev}  {name}")
+    say("    Let's find the one that looks at your workspace.")
+    if _ask("UNPLUG that camera, then press Enter (or type a to tune all of them): ") == "a":
+        return list(cams)
+    after = _plugin_cameras(py, env)
+    gone = [d for d in cams if d not in after]
+    if len(gone) != 1:
+        warn("Could not tell which camera was unplugged; tuning all USB cameras instead.")
+        say("    Plug the camera back in now.")
+        _wait_for_new_camera(py, env, after, seconds=30)
+        return list(_plugin_cameras(py, env))
+    say("    Got it. Now plug it back in.")
+    dev = _wait_for_new_camera(py, env, after)
+    if not dev:
+        warn("The camera did not come back. It will be tuned automatically when you plug it in.")
+        return []
+    ok(f"Workspace camera: {_plugin_cameras(py, env).get(dev, ('camera',))[0]} at {dev}")
+    return [dev]
+
+
+def prepare_camera_tuner(tools):
+    """Put camera_tune.py in place; return the udev rule text it needs (or None on failure)."""
+    target = tools / "camera_tune.py"
+    local = Path(__file__).resolve().parent / "camera_tune.py"
+    try:
+        if local.exists():
+            shutil.copyfile(local, target)
+        else:
+            target.write_bytes(fetch(f"{SETUP_REPO_RAW}/camera_tune.py"))
+        return subprocess.run([sys.executable, str(target), "rule"], capture_output=True,
+                              text=True, check=True).stdout
+    except (OSError, urllib.error.URLError, subprocess.CalledProcessError) as e:
+        problem(f"Could not get the camera tuner ({e})")
+        return None
+
+
+def setup_cameras(args, tools, uv):
+    step("Camera tuning (USB cameras for robot vision)")
+    target = tools / "camera_tune.py"
+    if not target.exists():
+        return
+    py = [sys.executable, str(target)]
+    if not shutil.which("v4l2-ctl"):
+        # Needs v4l-utils from the final command; the camera is tuned automatically right after it.
+        subprocess.run(py + ["install", "--no-rule"], capture_output=True)
+        say("    Cameras will be tuned automatically after you run the final command below.")
+        return
+    env = dict(os.environ)
+    if uv:
+        env["PATH"] = os.pathsep.join([str(Path(uv).parent), env.get("PATH", "")])
+        # Download OpenCV now, so tuning a newly plugged-in camera later works offline.
+        subprocess.run([str(uv), "run", "--quiet", "--no-project", "--python", "3.12",
+                        "--with", "opencv-python-headless", "--with", "numpy", "python", "-c", "import cv2"],
+                       env=env, capture_output=True)
+
+    # While setup handles cameras, the plug-in rule must not tune the same camera at once.
+    busy = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "camera-tune" / ".setup-active"
+    busy.parent.mkdir(parents=True, exist_ok=True)
+    busy.write_text(str(os.getpid()))
+    try:
+        chosen = choose_cameras(args, py, env)
+        cams = _plugin_cameras(py, env)
+        for dev in chosen:
+            name, has_profile = cams.get(dev, (dev, False))
+            if has_profile and not args.retune_cameras:
+                subprocess.run(py + ["apply", "--device", dev, "--adapt"], env=env, capture_output=True)
+                ok(f"{dev}: earlier tuning applied and brightness checked ({name})")
+                continue
+            say(f"    Tuning {dev} ({name}): keep it still, pointed at your workspace, lights on ...")
+            if subprocess.run(py + ["tune", "--device", dev], env=env).returncode != 0:
+                problem(f"{dev} could not be tuned. Close apps using the camera, then run:  "
+                        f"python3 {target} tune --device {dev}")
+    finally:
+        busy.unlink(missing_ok=True)
+
+    if subprocess.run(py + ["install", "--no-rule"], env=env).returncode == 0:
+        ok("From now on, cameras are tuned automatically whenever they are plugged in")
+    else:
+        problem("Could not set up automatic camera tuning (see the output above)")
+    NOTES.append(f"Camera moved or lighting changed a lot? Re-tune:  python3 {target} tune")
 
 
 # --------------------------------------------------------------------------------------
@@ -875,7 +1388,8 @@ def launch(resources, launcher, node, uv):
 # --------------------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="Install Antigravity + custom-models add-on + Robotics plugin.")
-    ap.add_argument("--yes", "-y", action="store_true", help="do not ask before closing Antigravity")
+    ap.add_argument("--yes", "-y", action="store_true",
+                    help="answer yes to every question (e.g. closing Antigravity)")
     ap.add_argument("--app-dir", help="(Linux) where the app is / should be installed")
     ap.add_argument("--latest-app", action="store_true", help="install Google's newest app build (untested)")
     ap.add_argument("--reinstall-app", action="store_true", help="reinstall the app even if present")
@@ -884,6 +1398,11 @@ def main():
     ap.add_argument("--skip-addon", action="store_true")
     ap.add_argument("--skip-robotics", action="store_true")
     ap.add_argument("--skip-uv", action="store_true")
+    ap.add_argument("--skip-cameras", action="store_true", help="(Linux) do not set up camera tuning")
+    ap.add_argument("--retune-cameras", action="store_true",
+                    help="(Linux) tune connected cameras again even if they already have a profile")
+    ap.add_argument("--robot-arm", action="store_true",
+                    help="(Linux) also allow using a real robot arm over USB (e.g. SO-101)")
     ap.add_argument("--no-launch", action="store_true")
     ap.add_argument("--restore-addon", action="store_true", help="remove the add-on and exit")
     args = ap.parse_args()
@@ -894,6 +1413,9 @@ def main():
     say(f"Antigravity setup  |  {system}-{arch}  |  Python {platform.python_version()}")
     tools = tools_dir()
     say(f"Setup files: {tools}")
+    if not args.restore_addon:
+        check_disk_space(tools)
+    check_https(args)
 
     node = ensure_node(tools, system, arch)
 
@@ -912,20 +1434,23 @@ def main():
     else:
         resources = ensure_app(args, system, arch)
 
+    camera_rule = prepare_camera_tuner(tools) if IS_LINUX and not args.skip_cameras else None
+    system_requirements(args, resources, camera_rule)
     uv = None if args.skip_uv else ensure_uv()
 
     launcher = None
     if IS_LINUX and resources:
-        linux_sandbox_check(resources.parent)
         launcher = write_linux_launcher(resources.parent, node, uv)
     expose_runtime_tools(node, uv)
 
     addon_repo = None if args.skip_addon else install_addon(args, node, tools, resources)
     robotics_dir = None if args.skip_robotics else install_robotics(args)
+    if IS_LINUX and not args.skip_cameras:
+        setup_cameras(args, tools, uv)
 
     verify(resources, addon_repo, node, robotics_dir)
 
-    if resources and not args.no_launch:
+    if resources and not args.no_launch and not ADMIN["app_blocked"]:
         launch(resources, launcher, node, uv)
 
     say("\n" + "=" * 70)
@@ -934,19 +1459,30 @@ def main():
         for msg in PROBLEMS:
             say(f"  - {msg}")
         say("Running setup again is safe: it reuses what is already installed.")
+    elif ADMIN["commands"]:
+        say("Almost done. Everything is installed except one last step (below).")
     else:
         say("Setup complete. Everything is installed.")
     say("""
-Next steps inside Antigravity:
+In Antigravity:
   * Sign in with your Google account (first start only).
-  * Custom models: Settings -> Models & Usage -> Custom Models -> Add model,
-    then pick the model in the chat's model dropdown.
-  * Robotics: try "Generate a pelican riding a bicycle simulation in MuJoCo."
-    Skills that call Gemini perception need GEMINI_API_KEY set in your environment.
-
-After Antigravity updates itself, run this setup again to re-apply the add-on
-(it keeps the installed app and only re-patches it). To remove the add-on:  setup.py --restore-addon""")
+  * Try the Robotics plugin: "Generate a pelican riding a bicycle simulation in MuJoCo."
+  * Optional: add other AI models in Settings -> Models & Usage -> Custom Models.""")
+    for msg in NOTES:
+        say(f"  * {msg}")
     say("=" * 70)
+    if ADMIN["commands"]:
+        script = write_finish_script(tools)
+        say("\nONE LAST STEP: copy this command into the terminal and press Enter.")
+        say("It asks for your computer password, because it changes system settings.\n")
+        say(f"    sudo sh {script}\n")
+        say("It will only:")
+        for r in ADMIN["reasons"]:
+            say(f"  - {r}")
+        say(f"\n(To read exactly what it runs first:  cat {script} )")
+        if ADMIN["app_blocked"]:
+            say("After it finishes, open Antigravity from the applications menu.")
+        say("")
     return 1 if PROBLEMS else 0
 
 
@@ -955,6 +1491,14 @@ if __name__ == "__main__":
         sys.exit(main())
     except SetupError as e:
         say(f"\n[ERROR] {e}")
+        sys.exit(1)
+    except urllib.error.URLError as e:
+        if _is_cert_error(e):
+            say("\n[ERROR] A secure download failed because security certificates are missing. "
+                "Install your system's 'ca-certificates' package and run setup again.")
+        else:
+            say(f"\n[ERROR] Could not download a file ({e.reason}). "
+                "Check your internet connection and run setup again.")
         sys.exit(1)
     except KeyboardInterrupt:
         say("\nCancelled.")

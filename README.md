@@ -1,191 +1,223 @@
 # Physical AI Workshop Setup
 
-One command that prepares a computer for the Physical AI workshop. It installs:
+Get your computer ready for the Physical AI workshop with **one command**.
 
-| What | Why |
-| --- | --- |
-| **Google Antigravity** (standalone desktop app, version 2.39.0) | The agentic coding app used in the workshop |
-| **[antigravity-add-model](https://github.com/vahapogut/antigravity-add-model)** add-on | Lets you add your own models and providers (OpenRouter, OpenAI, Anthropic, Groq, Ollama, LM Studio, …) next to the built-in ones |
-| **[Robotics plugin](https://github.com/google-deepmind/robotics-antigravity-plugin)** by Google DeepMind, with the **MuJoCo skills** | Robot perception, motion planning, MuJoCo simulation, sim2real, SO-101 / YAM / Franka bring-up |
-| **Node.js 22** and **uv** | Tools that the add-on and the Robotics skills need to run |
+## Installation
 
-When it finishes, Antigravity opens with everything ready.
+### Linux
 
----
+1. **Connect your USB camera** and point it at your workspace (skip this if you don't have one yet).
+2. **Open a terminal** (press `Ctrl` + `Alt` + `T`), paste this command and press Enter:
 
-## Quick start
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/sarthakjain08/Physical-ai-workshop-setup/main/install.sh | sh
+   ```
 
-You need an internet connection and about **2 GB** of free disk space. You do **not** need to install anything first. The installer gets Python for you on Windows and tells you what to do on Linux and macOS if Python is missing.
+   If it says `curl: command not found`, use this one instead:
+
+   ```sh
+   wget -qO- https://raw.githubusercontent.com/sarthakjain08/Physical-ai-workshop-setup/main/install.sh | sh
+   ```
+
+3. **If it shows "ONE LAST STEP" at the end,** copy the `sudo sh …` command it shows, paste it and press Enter. It asks for your computer password. This only appears when your computer is missing something (setup lists exactly what), and setup itself never asks for your password.
+
+If you have more than one USB camera, setup asks you to unplug and replug the one that looks at your workspace, so it knows which one to tune.
 
 ### Windows
 
-1. Open https://github.com/sarthakjain08/Physical-ai-workshop-setup and click **Code → Download ZIP**.
-2. Unzip it, open the folder, and **double-click `install.bat`**.
-3. If Windows shows "Windows protected your PC", click **More info → Run anyway**.
+1. **Open PowerShell** (search "PowerShell" in the Start menu) and paste this command:
 
-Or paste this into **PowerShell**:
+   ```powershell
+   irm https://raw.githubusercontent.com/sarthakjain08/Physical-ai-workshop-setup/main/install.ps1 | iex
+   ```
 
-```powershell
-irm https://raw.githubusercontent.com/sarthakjain08/Physical-ai-workshop-setup/main/install.ps1 | iex
-```
+   Prefer clicking? Download this repository (**Code → Download ZIP**), unzip it, and double-click **`install.bat`**. If Windows says "Windows protected your PC", click **More info → Run anyway**.
 
-### macOS and Linux
+2. **Click "Yes"** if Windows asks for permission.
 
-Open a **Terminal** and paste:
+### macOS
+
+Open **Terminal** and paste the same command as on Linux:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sarthakjain08/Physical-ai-workshop-setup/main/install.sh | sh
 ```
 
-Or, from a downloaded or cloned copy of this repository:
-
-```sh
-cd Physical-ai-workshop-setup
-sh install.sh
-```
-
-This works the same in bash, zsh and fish.
-
-### Already have Python 3.8+?
-
-You can run the script directly on any OS:
-
-```sh
-python3 setup.py      # Linux / macOS
-py setup.py           # Windows
-```
-
 ---
 
-## What happens while it runs
-
-The installer prints each step. A normal run looks like this:
+That's it. Setup takes about **5–10 minutes** and needs about **3 GB** of free space. When it's done you'll see:
 
 ```
-==> Node.js 22 ...                  [OK]
-==> Antigravity desktop app         [OK] Installed: ...
-==> uv ...                          [OK]
-==> Custom-models add-on ...        CHECK PASSED ... PATCH INSTALLED ...  [OK]
-==> Robotics plugin ...             [OK] Robotics plugin 0.1.14 installed ...
-==> Checking the result             [OK] ...
 Setup complete. Everything is installed.
 ```
 
-- It takes about **5–10 minutes**, mostly downloading (~250 MB).
-- **If Antigravity is open**, it asks before closing it. Save your work first.
-- **On Ubuntu 23.10 or newer** it may ask for your password once (`sudo`). Antigravity needs this to start on those systems.
-- It ends with **`Setup complete. Everything is installed.`** If anything did not finish, it lists exactly what. **Running it again is always safe**: it reuses what is already installed.
+Then Antigravity opens by itself. **Sign in with your Google account**, and you're ready.
+
+**Good to know**
+- **Save your work in Antigravity first** if it's open. Setup will ask before closing it.
+- **Setup checks your computer first.** Anything that needs your password goes into the one final command, which you run yourself. You can read it first with the `cat` command that setup shows.
+- **Cameras plugged in later** are tuned automatically the moment you connect them.
+- **If something fails,** run the same command again. It's always safe and picks up where it left off.
 
 ---
 
-## After installing
+## What gets installed
 
-1. **Open Antigravity.**
-   - Linux: the applications menu, or the `antigravity` command.
-   - Windows: the Start menu.
-   - macOS: Applications.
-2. **Sign in** with your Google account (first start only).
-3. **Add a custom model (optional):** go to **Settings → Models & Usage → Custom Models → Add model**.
-   1. Choose a provider and enter its API key.
-   2. Click **Test connection**, then **Save model**.
-   3. Pick the model from the chat's model dropdown.
-   
-   For local models (Ollama, LM Studio), start the local server first, then click **Discover local**.
-4. **Try the Robotics plugin.** Ask the agent, for example:
+| | |
+| --- | --- |
+| **Google Antigravity** | The AI coding app used in the workshop |
+| **Custom models add-on** | Lets you use other AI models in Antigravity: OpenAI, Anthropic, OpenRouter, Groq, Ollama, LM Studio and more |
+| **Robotics plugin** by Google DeepMind | Robot simulation in MuJoCo, motion planning, perception, and real robot arms (SO-101, YAM, Franka) |
+| **Camera tuning** (Linux) | Sets up USB cameras for robot vision: no flicker, steady brightness, true colours. Runs automatically whenever a camera is plugged in. |
+| **Node.js** and **uv** | Helper tools that the above need |
+| **Anything else your computer is missing** | Only what's required, for example git or graphics libraries. Setup checks first and installs only what's missing. On most computers nothing is. |
+
+Everything is downloaded from its official source.
+
+---
+
+## First steps in Antigravity
+
+1. **Sign in** with your Google account.
+2. **Try the Robotics plugin.** Type this into the chat:
    > Generate a pelican riding a bicycle simulation in MuJoCo.
+3. **(Optional) Add another AI model:**
+   1. Go to **Settings → Models & Usage → Custom Models → Add model**.
+   2. Pick a provider, paste your API key, then click **Test connection → Save model**.
+   3. Choose the model from the model menu in the chat.
+   
+   Using Ollama or LM Studio on your own computer? Start it first, then click **Discover local**.
 
-   > Create a MuJoCo grocery sorting task using a LeRobot SO-101 arm.
-
-   Some Robotics skills use Gemini perception models. For those, set a `GEMINI_API_KEY` environment variable (get a key at https://aistudio.google.com/apikey), then restart Antigravity.
+Some robotics features use Google's Gemini vision models. For those, get a free key at https://aistudio.google.com/apikey and save it as an environment variable named `GEMINI_API_KEY`, then restart Antigravity.
 
 > [!WARNING]
-> **Real robots:** a moving robot can injure people and damage equipment. Stay next to it, keep the workspace clear, and keep a way to cut power within reach.
+> **Working with a real robot?** Stay next to it, keep the area clear, and keep a way to switch off its power within reach.
 
 ---
 
-## Options
+## Camera tuning (Linux)
 
-Pass options to `setup.py`, `install.sh` or `install.ps1`, for example `sh install.sh --yes`.
+Setup tunes every **plug-in USB camera** for robot vision. Built-in laptop cameras are left alone.
+
+- **Flicker:** detects whether your lights flicker at 50 or 60 Hz and removes the stripes this causes.
+- **Exposure:** locks it to a flicker-free value, so brightness doesn't jump when a hand or the arm moves.
+- **Colour:** keeps natural colours (resets saturation, contrast and so on to the manufacturer's values) and uses the most neutral white balance.
+- **Remembered:** the settings are saved for that camera and re-applied every time it's plugged in and at login.
+
+**Tune again** whenever the lighting or the camera's position changes:
+
+```sh
+python3 ~/.local/share/antigravity-setup/camera_tune.py tune
+```
+
+Other commands: `list` (show cameras), `reset` (manufacturer settings), `apply` (re-apply saved settings).
+
+If tuning says the camera is busy, close apps that show it (Cheese, a browser tab, a video call) and try again.
+
+---
+
+## Problems?
+
+| What you see | What to do |
+| --- | --- |
+| Any error during setup | Run the install command again |
+| Camera picture too dark, too bright, wrong colours or striped | Re-tune it: `python3 ~/.local/share/antigravity-setup/camera_tune.py tune` |
+| **Custom Models** disappeared after Antigravity updated | Run the install command again |
+| `The add-on does not support this Antigravity version` | Antigravity updated to a version the add-on doesn't support yet. Antigravity still works, just without custom models for now. |
+| Antigravity won't open (Linux) | Run: `sudo chown root:root ~/.local/share/Programs/antigravity/chrome-sandbox && sudo chmod 4755 ~/.local/share/Programs/antigravity/chrome-sandbox` |
+| `antigravity: command not found` (Linux) | Open a new terminal, or start Antigravity from the applications menu |
+| MuJoCo Studio panel doesn't open | Windows: sign out and back in once. macOS: install Node.js from https://nodejs.org. |
+| `Python 3.8 or newer is required` | Linux: `sudo apt install python3`. macOS: `xcode-select --install`. |
+| `Only … GB free` | Free up at least 3 GB of disk space and run the command again |
+| Using a real robot arm: "permission denied" on `/dev/ttyACM0` (Linux) | Run the install command again with `--robot-arm` at the end (see Options). It takes effect right away, with no logout. |
+| macOS: a window asks to install "Command Line Tools" | Click **Install**, wait for it to finish, then run the command again |
+
+Still stuck? [Open an issue](https://github.com/sarthakjain08/Physical-ai-workshop-setup/issues) and include the setup output and your operating system. Remove your username from any file paths before posting.
+
+---
+
+<details>
+<summary><strong>Advanced: options, install locations and uninstalling</strong></summary>
+
+### Running from a downloaded copy
+
+If you cloned or downloaded this repository, you can run it from that folder instead:
+
+```sh
+sh install.sh          # Linux / macOS
+install.bat            # Windows
+python3 setup.py       # any computer that already has Python 3.8+
+```
+
+`setup.py` does the actual work. `install.sh`, `install.bat` and `install.ps1` only make sure Python is available and then run it.
+
+### Options
+
+Add options to the end of any install command. For the one-line commands, use `sh -s -- <option>`. For example:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sarthakjain08/Physical-ai-workshop-setup/main/install.sh | sh -s -- --yes
+```
 
 | Option | What it does |
 | --- | --- |
-| `--yes` | Don't ask before closing Antigravity |
-| `--no-launch` | Don't start Antigravity at the end |
-| `--skip-app` | Use the Antigravity that is already installed |
-| `--skip-addon` | Don't install the custom-models add-on |
+| `--yes` | Answer "yes" to every question (closing Antigravity, installing missing system tools) |
+| `--no-launch` | Don't open Antigravity at the end |
+| `--skip-app` | Keep the Antigravity you already have |
+| `--skip-addon` | Don't install the custom models add-on |
 | `--skip-robotics` | Don't install the Robotics plugin |
 | `--skip-uv` | Don't install uv |
-| `--reinstall-app` | Download and reinstall Antigravity even if it is installed |
-| `--latest-app` | Install Google's newest Antigravity instead of the tested 2.39.0 (the add-on may not support it yet) |
-| `--app-dir PATH` | (Linux) Use or install Antigravity in this folder |
-| `--restore-addon` | Remove the custom-models add-on and restore the original app files |
+| `--robot-arm` | (Linux) Also allow using a real robot arm over USB, such as the SO-101. This is added to the final `sudo sh …` command. |
+| `--skip-cameras` | (Linux) Don't set up camera tuning |
+| `--retune-cameras` | (Linux) Tune connected cameras again, even if they were tuned before |
+| `--reinstall-app` | Reinstall Antigravity even if it's already installed |
+| `--latest-app` | Install the newest Antigravity instead of the tested version 2.39.0 (the add-on may not support it yet) |
+| `--app-dir PATH` | (Linux) Install Antigravity into this folder |
+| `--restore-addon` | Remove the custom models add-on |
 
----
+### Where things go
 
-## Where things are installed
-
-| Item | Linux | macOS | Windows |
+| | Linux | Windows | macOS |
 | --- | --- | --- | --- |
-| Antigravity | `~/.local/share/Programs/antigravity` | `/Applications/Antigravity.app` (or `~/Applications`) | `%LOCALAPPDATA%\Programs\antigravity` |
-| Node.js 22, add-on source | `~/.local/share/antigravity-setup` | `~/Library/Application Support/antigravity-setup` | `%LOCALAPPDATA%\antigravity-setup` |
-| Robotics plugin | `~/.gemini/config/plugins/robotics` | same | `%USERPROFILE%\.gemini\config\plugins\robotics` |
-| uv | `~/.local/bin/uv` | same | `%USERPROFILE%\.local\bin\uv.exe` |
-| Launcher | `~/.local/bin/antigravity` + menu entry | – | – |
-| Add-on backup of the original app | `~/.local/state/antigravity-add-model` | `~/Library/Application Support/antigravity-add-model` | `%LOCALAPPDATA%\antigravity-add-model` |
+| Antigravity | `~/.local/share/Programs/antigravity` | `%LOCALAPPDATA%\Programs\antigravity` | `/Applications/Antigravity.app` |
+| Robotics plugin | `~/.gemini/config/plugins/robotics` | `%USERPROFILE%\.gemini\config\plugins\robotics` | `~/.gemini/config/plugins/robotics` |
+| Camera tuner and settings | `~/.local/share/antigravity-setup/camera_tune.py`, `~/.config/camera-tune/` | – | – |
+| Node.js and add-on files | `~/.local/share/antigravity-setup` | `%LOCALAPPDATA%\antigravity-setup` | `~/Library/Application Support/antigravity-setup` |
+| uv | `~/.local/bin/uv` | `%USERPROFILE%\.local\bin\uv.exe` | `~/.local/bin/uv` |
 
-An existing Robotics plugin is never deleted. It is moved to `~/.gemini/config/plugins-backup-robotics-<date>`.
+If you already had the Robotics plugin, the old copy is kept in `~/.gemini/config/plugins-backup-robotics-<date>`.
 
----
+### Uninstall
 
-## Troubleshooting
-
-| Problem | Fix |
-| --- | --- |
-| **Antigravity updated itself, and Custom Models disappeared** | Run the installer again. It keeps the app and re-applies the add-on. |
-| `The add-on does not support this Antigravity version` | Antigravity was updated to a version the add-on does not know yet. The app still works, just without custom models. Check [antigravity-add-model](https://github.com/vahapogut/antigravity-add-model) for an update. |
-| `APP_CHANGED` from the add-on | Run the installer (not the add-on's own scripts directly). It already includes the fix for this. |
-| **Linux:** Antigravity does not start | Run `sudo chown root:root ~/.local/share/Programs/antigravity/chrome-sandbox && sudo chmod 4755 ~/.local/share/Programs/antigravity/chrome-sandbox` |
-| **Linux:** `antigravity: command not found` | Open a new terminal, or use the applications menu. `~/.local/bin` must be on your PATH. |
-| MuJoCo Studio panel does not open | Node.js must be visible to Antigravity. On macOS, install Node.js 22 from https://nodejs.org. On Windows, sign out and back in once after setup. |
-| A download failed | Check your internet connection and run the installer again. |
-| `Python 3.8 or newer is required` | Linux: `sudo apt install python3`. macOS: `xcode-select --install`. Windows: https://www.python.org/downloads/ |
-
-When asking for help, include the full installer output and your operating system. **Before posting the output publicly, remove your username from any paths in it** (for example `/home/<you>/…` or `C:\Users\<you>\…`).
-
----
-
-## Uninstall
-
-1. **Remove the add-on only:** `python3 setup.py --restore-addon` (Windows: `py setup.py --restore-addon`).
-2. **Remove the Robotics plugin:** delete `~/.gemini/config/plugins/robotics`.
-3. **Remove Antigravity:**
+1. **Custom models add-on:** run the install command with `--restore-addon`.
+2. **Robotics plugin:** delete the `robotics` plugin folder shown above.
+3. **Antigravity:**
    - Linux: delete `~/.local/share/Programs/antigravity`, `~/.local/bin/antigravity` and `~/.local/share/applications/antigravity.desktop`.
-   - macOS: drag Antigravity to the Trash.
    - Windows: **Settings → Apps → Antigravity → Uninstall**.
-4. **Remove the setup tools:** delete the `antigravity-setup` folder listed in [Where things are installed](#where-things-are-installed).
+   - macOS: drag Antigravity to the Trash.
+4. **Camera tuning (Linux):** run `python3 ~/.local/share/antigravity-setup/camera_tune.py reset`. Then delete `/etc/udev/rules.d/70-camera-tune.rules` (with `sudo`), `~/.config/systemd/user/camera-tune*` and `~/.config/camera-tune`.
+5. **Setup files:** delete the `antigravity-setup` folder shown above.
 
----
+### Tested on
 
-## Tested status
-
-| Platform | Status |
+| | |
 | --- | --- |
-| Linux x64 (Ubuntu 22.04) | Full install, re-run and `--restore-addon` tested |
-| Linux arm64 | Not tested yet |
+| Linux: Ubuntu 22.04 and 24.04 (x64), including brand-new installs | ✅ Tested |
+| Camera tuning: Lenovo FHD Webcam with an SO-101 workspace (Ubuntu 22.04) | ✅ Tested |
 | Windows 10/11 | Not tested yet |
-| macOS (Apple Silicon / Intel) | Not tested yet |
+| macOS | Not tested yet |
 
-If you try it on an untested platform, please open an issue with the result.
+Tried it on something not yet tested? Please share how it went in an issue.
+
+</details>
 
 ---
 
-## Credits and licenses
+## Credits
 
-This repository only contains the installer scripts. Everything it installs is downloaded from its official source, under that project's own license:
+This repository contains only the setup scripts. Everything else is downloaded from its official source and stays under its own license:
 
-- Google Antigravity: [antigravity.google](https://antigravity.google), Google's terms of service. Installing it means you accept them.
-- antigravity-add-model: [vahapogut/antigravity-add-model](https://github.com/vahapogut/antigravity-add-model)
-- Robotics plugin and MuJoCo: [google-deepmind/robotics-antigravity-plugin](https://github.com/google-deepmind/robotics-antigravity-plugin) and [google-deepmind/mujoco](https://github.com/google-deepmind/mujoco), Apache 2.0
-- Node.js: [nodejs.org](https://nodejs.org). uv: [astral.sh/uv](https://docs.astral.sh/uv/)
-
-The add-on changes Antigravity's application files. Google does not provide or support it.
+- [Google Antigravity](https://antigravity.google). Installing it means you accept Google's terms of service.
+- [antigravity-add-model](https://github.com/vahapogut/antigravity-add-model). This add-on is not made or supported by Google.
+- [Robotics plugin](https://github.com/google-deepmind/robotics-antigravity-plugin) and [MuJoCo](https://github.com/google-deepmind/mujoco) by Google DeepMind (Apache 2.0)
+- [Node.js](https://nodejs.org) and [uv](https://docs.astral.sh/uv/)
