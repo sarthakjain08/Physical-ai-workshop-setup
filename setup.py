@@ -84,6 +84,11 @@ NODE_DIST = f"https://nodejs.org/dist/latest-v{NODE_MAJOR}.x/"
 
 USER_AGENT = "antigravity-setup-script"
 
+# macOS: apps in /Applications are signed and protected ("App Management"), so the add-on is
+# applied to a separate copy that is re-signed locally. The official app is never modified.
+MAC_CLONE_NAME = "Antigravity (add-model).app"
+MAC_CLONE_BUNDLE_SUFFIX = ".addmodel"
+
 # --------------------------------------------------------------------------------------
 # Small helpers
 # --------------------------------------------------------------------------------------
@@ -734,9 +739,24 @@ def sandbox_needs_fix(app_root):
 # --------------------------------------------------------------------------------------
 # antigravity-add-model add-on
 # --------------------------------------------------------------------------------------
-def run_deploy(node, repo, extra_args, resources):
-    """Run the add-on installer with a 022 umask (it compares file modes of its backup)."""
-    cmd = [node.node, repo / "scripts" / "deploy.mjs", "--resources", resources] + extra_args
+def mac_clone_path():
+    return HOME / "Applications" / MAC_CLONE_NAME
+
+
+def is_mac_clone(app):
+    """True if `app` is a copy made by the add-on's macos-clone script (never the official app)."""
+    import plistlib  # noqa: PLC0415
+    try:
+        with open(Path(app) / "Contents" / "Info.plist", "rb") as f:
+            return plistlib.load(f).get("CFBundleIdentifier", "").endswith(MAC_CLONE_BUNDLE_SUFFIX)
+    except (OSError, ValueError):
+        return False
+
+
+def run_deploy(node, repo, extra_args, resources, script="deploy.mjs"):
+    """Run an add-on script with a 022 umask (it compares file modes of its backup)."""
+    cmd = [node.node, repo / "scripts" / script]
+    cmd += extra_args if script != "deploy.mjs" else ["--resources", resources] + extra_args
     old = None
     if not IS_WIN:
         old = os.umask(0o022)
@@ -760,6 +780,24 @@ def install_addon(args, node, tools, resources):
     if check.returncode != 0 or "CHECK PASSED" not in (check.stdout or ""):
         raise SetupError("The add-on does not support this Antigravity version (see the output above). "
                          "The app was left unchanged. If you used --latest-app, run setup again without it.")
+    if IS_MAC:
+        # Patching the signed app in /Applications fails (EPERM from macOS App Management) and
+        # would break its signature anyway. Patch a re-signed copy in ~/Applications instead.
+        official = resources.parent.parent
+        if is_mac_clone(official):
+            raise SetupError(f"{official} is the add-on copy, not the official app. Run setup with "
+                             "--app-dir pointing to the official Antigravity.app.")
+        say(f"    Making a copy with the add-on: {mac_clone_path()} (the official app stays unchanged)")
+        res = run_deploy(node, repo, ["--source", official, "--target", mac_clone_path()],
+                         None, script="macos-clone.mjs")
+        if res.returncode != 0 or "CLONE READY" not in (res.stdout or ""):
+            raise SetupError("Making the add-on copy of Antigravity failed (see the output above). "
+                             "The official app was left unchanged.")
+        ok(f"Add-on installed in '{MAC_CLONE_NAME[:-4]}' (Settings -> Models & Usage -> Custom Models)")
+        NOTES.append(f"Open '{MAC_CLONE_NAME[:-4]}' (in the Applications folder of your home folder, or "
+                     "search it with Spotlight) to use custom models. The plain 'Antigravity' app "
+                     "works too, just without them.")
+        return repo
     res = run_deploy(node, repo, [], resources)
     out = res.stdout or ""
     if res.returncode != 0 or "PATCH INSTALLED" not in out:
@@ -775,6 +813,14 @@ def restore_addon(node, tools, resources, assume_yes):
     if not (repo / "scripts" / "deploy.mjs").exists():
         raise SetupError(f"The add-on was not installed by this script ({repo} is missing).")
     close_app(assume_yes, resources.parent if IS_LINUX else None)
+    if IS_MAC:
+        clone = mac_clone_path()
+        if is_mac_clone(clone):
+            rmtree(clone)
+            ok(f"Removed {clone} (the official app was never changed)")
+        else:
+            ok("No add-on copy found; nothing to remove")
+        return
     res = run_deploy(node, repo, ["--restore"], resources)
     if res.returncode != 0:
         raise SetupError("Restore failed (see the output above).")
@@ -1252,7 +1298,7 @@ def _plugin_cameras(py, env):
     cams = {}
     for line in out.splitlines():
         parts = line.split()
-        if line.startswith("/dev/video") and "[plug-in]" in line:
+        if line.startswith(("/dev/video", "usb:")) and "[plug-in]" in line:
             cams[parts[0]] = (" ".join(parts[2:-2]), line.endswith("profile: yes"))
     return cams
 
@@ -1342,12 +1388,18 @@ def setup_cameras(args, tools, uv):
     env = dict(os.environ)
     if uv:
         env["PATH"] = os.pathsep.join([str(Path(uv).parent), env.get("PATH", "")])
-        # Download OpenCV now, so tuning a newly plugged-in camera later works offline and
-        # does not have to download it silently in the background.
-        subprocess.run([str(uv), "run", "--quiet", "--no-project", "--python", "3.12",
-                        "--with", "opencv-python-headless", "--with", "numpy", "python", "-c", "import cv2"],
+        # Download OpenCV (and on macOS the USB library) now, so tuning a newly plugged-in camera
+        # later works offline and does not have to download it silently in the background.
+        deps = ["opencv-python-headless", "numpy"] + (["pyusb", "libusb-package"] if IS_MAC else [])
+        subprocess.run([str(uv), "run", "--quiet", "--no-project", "--python", "3.12"]
+                       + [a for d in deps for a in ("--with", d)] + ["python", "-c", "import cv2"],
                        env=env, capture_output=True)
-    if not shutil.which("v4l2-ctl"):
+    if IS_MAC and not uv:
+        problem("Camera tuning needs uv, which could not be installed. Run setup again.")
+        return
+    if IS_MAC:
+        say("    macOS may ask whether Terminal can use the camera: click OK / Allow.")
+    if IS_LINUX and not shutil.which("v4l2-ctl"):
         # Needs v4l-utils from the final command; the camera is tuned automatically right after it.
         subprocess.run(py + ["install", "--no-rule"], env=env, capture_output=True)
         say("    Cameras will be tuned automatically after you run the final command below.")
@@ -1374,7 +1426,12 @@ def setup_cameras(args, tools, uv):
         busy.unlink(missing_ok=True)
 
     if subprocess.run(py + ["install", "--no-rule"], env=env).returncode == 0:
-        ok("From now on, cameras are tuned automatically whenever they are plugged in")
+        if IS_MAC:
+            # Background helpers get no camera access on macOS, so they re-apply but cannot measure.
+            ok("From now on, the tuning is re-applied whenever the camera is plugged in")
+            NOTES.append(f"Using a different camera? Tune it once:  python3 {target} tune")
+        else:
+            ok("From now on, cameras are tuned automatically whenever they are plugged in")
     else:
         problem("Could not set up automatic camera tuning (see the output above)")
     NOTES.append(f"Camera moved or lighting changed a lot? Re-tune:  python3 {target} tune")
@@ -1393,8 +1450,14 @@ def verify(resources, addon_repo, node, robotics_dir):
                 ok("Add-on code is present in the app")
             else:
                 problem("Add-on code was NOT found in the app")
-            res = run_deploy(node, addon_repo, ["--check"], resources)
-            if "CHECK PASSED" in (res.stdout or ""):
+            if IS_MAC:
+                sig = subprocess.run(["codesign", "--verify", "--deep", "--strict", str(resources.parent.parent)],
+                                     capture_output=True, text=True)
+                if sig.returncode == 0:
+                    ok("Add-on copy is correctly signed")
+                else:
+                    problem(f"The add-on copy's signature is not valid: {sig.stderr.strip()}")
+            elif "CHECK PASSED" in (run_deploy(node, addon_repo, ["--check"], resources).stdout or ""):
                 ok("Add-on compatibility check passes")
             else:
                 problem("Add-on compatibility check failed after installing")
@@ -1439,9 +1502,9 @@ def main():
     ap.add_argument("--skip-addon", action="store_true")
     ap.add_argument("--skip-robotics", action="store_true")
     ap.add_argument("--skip-uv", action="store_true")
-    ap.add_argument("--skip-cameras", action="store_true", help="(Linux) do not set up camera tuning")
+    ap.add_argument("--skip-cameras", action="store_true", help="(Linux, macOS) do not set up camera tuning")
     ap.add_argument("--retune-cameras", action="store_true",
-                    help="(Linux) tune connected cameras again even if they already have a profile")
+                    help="(Linux, macOS) tune connected cameras again even if they already have a profile")
     ap.add_argument("--robot-arm", action="store_true",
                     help="(Linux) also allow using a real robot arm over USB (e.g. SO-101)")
     ap.add_argument("--no-launch", action="store_true")
@@ -1475,7 +1538,8 @@ def main():
     else:
         resources = ensure_app(args, system, arch)
 
-    camera_rule = prepare_camera_tuner(tools) if IS_LINUX and not args.skip_cameras else None
+    cameras = (IS_LINUX or IS_MAC) and not args.skip_cameras
+    camera_rule = (prepare_camera_tuner(tools) or None) if cameras else None
     system_requirements(args, resources, camera_rule)
     uv = None if args.skip_uv else ensure_uv()
 
@@ -1485,8 +1549,10 @@ def main():
     expose_runtime_tools(node, uv)
 
     addon_repo = None if args.skip_addon else install_addon(args, node, tools, resources)
+    if IS_MAC and addon_repo:
+        resources = resources_of(mac_clone_path()) or resources  # verify and open the add-on copy
     robotics_dir = None if args.skip_robotics else install_robotics(args)
-    if IS_LINUX and not args.skip_cameras:
+    if cameras:
         setup_cameras(args, tools, uv)
 
     verify(resources, addon_repo, node, robotics_dir)

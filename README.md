@@ -43,6 +43,8 @@ Open **Terminal** and paste the same command as on Linux:
 curl -fsSL https://raw.githubusercontent.com/sarthakjain08/Physical-ai-workshop-setup/main/install.sh | sh
 ```
 
+On a Mac you get two apps: **Antigravity** (Google's official app, left unchanged) and **Antigravity (add-model)**, a copy with the custom models add-on. macOS doesn't allow changing the official app (its signature would break), so the add-on goes into the copy. Setup opens the copy for you. Later, find it with Spotlight or in the **Applications** folder inside your home folder. It has its own sign-in, so sign in once there too.
+
 ---
 
 That's it. Setup takes about **5–10 minutes** and needs about **3 GB** of free space. When it's done you'll see:
@@ -68,7 +70,7 @@ Then Antigravity opens by itself. **Sign in with your Google account**, and you'
 | **Google Antigravity** | The AI coding app used in the workshop |
 | **Custom models add-on** | Lets you use other AI models in Antigravity: OpenAI, Anthropic, OpenRouter, Groq, Ollama, LM Studio and more |
 | **Robotics plugin** by Google DeepMind | Robot simulation in MuJoCo, motion planning, perception, and real robot arms (SO-101, YAM, Franka) |
-| **Camera tuning** (Linux) | Sets up USB cameras for robot vision: no flicker, steady brightness, true colours. Runs automatically whenever a camera is plugged in. |
+| **Camera tuning** (Linux, macOS) | Sets up USB cameras for robot vision: no flicker, steady brightness, true colours. Applied automatically whenever the camera is plugged in. |
 | **Node.js** and **uv** | Helper tools that the above need |
 | **Anything else your computer is missing** | Only what's required, for example git or graphics libraries. Setup checks first and installs only what's missing. On most computers nothing is. |
 
@@ -95,7 +97,7 @@ Some robotics features use Google's Gemini vision models. For those, get a free 
 
 ---
 
-## Camera tuning (Linux)
+## Camera tuning (Linux, macOS)
 
 Setup tunes every **plug-in USB camera** for robot vision. Built-in laptop cameras are left alone.
 
@@ -107,12 +109,18 @@ Setup tunes every **plug-in USB camera** for robot vision. Built-in laptop camer
 **Tune again** whenever the lighting or the camera's position changes:
 
 ```sh
-python3 ~/.local/share/antigravity-setup/camera_tune.py tune
+python3 ~/.local/share/antigravity-setup/camera_tune.py tune                      # Linux
+python3 ~/Library/Application\ Support/antigravity-setup/camera_tune.py tune      # macOS
 ```
 
 Other commands: `list` (show cameras), `reset` (manufacturer settings), `apply` (re-apply saved settings).
 
-If tuning says the camera is busy, close apps that show it (Cheese, a browser tab, a video call) and try again.
+If tuning says the camera is busy, close apps that show it (Cheese, Photo Booth, a browser tab, a video call) and try again.
+
+**On a Mac:**
+- The first time, macOS asks whether **Terminal** may use the camera. Click **OK**. If you clicked "Don't Allow", turn on Terminal in **System Settings → Privacy & Security → Camera** and tune again.
+- A small background helper re-applies the saved settings when the camera is plugged in, at login, and if an app switches the camera back to automatic. It can't measure a camera on its own, because macOS doesn't give background programs camera access. So a **new** camera needs `tune` once (setup does this for the camera that's connected during setup). Its log is in `~/Library/Logs/camera-tune.log`.
+- Cameras are named like `usb:046d:082d@1-2` instead of `/dev/video2`. `list` shows them.
 
 ---
 
@@ -121,7 +129,7 @@ If tuning says the camera is busy, close apps that show it (Cheese, a browser ta
 | What you see | What to do |
 | --- | --- |
 | Any error during setup | Run the install command again |
-| Camera picture too dark, too bright, wrong colours or striped | Re-tune it: `python3 ~/.local/share/antigravity-setup/camera_tune.py tune` |
+| Camera picture too dark, too bright, wrong colours or striped | Re-tune it with the `tune` command under [Camera tuning](#camera-tuning-linux-macos) |
 | **Custom Models** disappeared after Antigravity updated | Run the install command again |
 | `The add-on does not support this Antigravity version` | Antigravity updated to a version the add-on doesn't support yet. Antigravity still works, just without custom models for now. |
 | Antigravity won't open (Linux) | Run: `sudo chown root:root ~/.local/share/Programs/antigravity/chrome-sandbox && sudo chmod 4755 ~/.local/share/Programs/antigravity/chrome-sandbox` |
@@ -168,8 +176,8 @@ curl -fsSL https://raw.githubusercontent.com/sarthakjain08/Physical-ai-workshop-
 | `--skip-robotics` | Don't install the Robotics plugin |
 | `--skip-uv` | Don't install uv |
 | `--robot-arm` | (Linux) Also allow using a real robot arm over USB, such as the SO-101. This is added to the final `sudo sh …` command. |
-| `--skip-cameras` | (Linux) Don't set up camera tuning |
-| `--retune-cameras` | (Linux) Tune connected cameras again, even if they were tuned before |
+| `--skip-cameras` | (Linux, macOS) Don't set up camera tuning |
+| `--retune-cameras` | (Linux, macOS) Tune connected cameras again, even if they were tuned before |
 | `--reinstall-app` | Reinstall Antigravity even if it's already installed |
 | `--latest-app` | Install the newest Antigravity instead of the tested version 2.39.0 (the add-on may not support it yet) |
 | `--app-dir PATH` | (Linux) Install Antigravity into this folder |
@@ -179,9 +187,9 @@ curl -fsSL https://raw.githubusercontent.com/sarthakjain08/Physical-ai-workshop-
 
 | | Linux | Windows | macOS |
 | --- | --- | --- | --- |
-| Antigravity | `~/.local/share/Programs/antigravity` | `%LOCALAPPDATA%\Programs\antigravity` | `/Applications/Antigravity.app` |
+| Antigravity | `~/.local/share/Programs/antigravity` | `%LOCALAPPDATA%\Programs\antigravity` | `/Applications/Antigravity.app` (unchanged), add-on copy: `~/Applications/Antigravity (add-model).app` |
 | Robotics plugin | `~/.gemini/config/plugins/robotics` | `%USERPROFILE%\.gemini\config\plugins\robotics` | `~/.gemini/config/plugins/robotics` |
-| Camera tuner and settings | `~/.local/share/antigravity-setup/camera_tune.py`, `~/.config/camera-tune/` | – | – |
+| Camera tuner and settings | `~/.local/share/antigravity-setup/camera_tune.py`, `~/.config/camera-tune/` | – | `~/Library/Application Support/antigravity-setup/camera_tune.py`, `~/.config/camera-tune/`, `~/Library/LaunchAgents/org.physical-ai.camera-tune.plist` |
 | Node.js and add-on files | `~/.local/share/antigravity-setup` | `%LOCALAPPDATA%\antigravity-setup` | `~/Library/Application Support/antigravity-setup` |
 | uv | `~/.local/bin/uv` | `%USERPROFILE%\.local\bin\uv.exe` | `~/.local/bin/uv` |
 
@@ -189,13 +197,15 @@ If you already had the Robotics plugin, the old copy is kept in `~/.gemini/confi
 
 ### Uninstall
 
-1. **Custom models add-on:** run the install command with `--restore-addon`.
+1. **Custom models add-on:** run the install command with `--restore-addon`. (On macOS this deletes the `Antigravity (add-model)` copy.)
 2. **Robotics plugin:** delete the `robotics` plugin folder shown above.
 3. **Antigravity:**
    - Linux: delete `~/.local/share/Programs/antigravity`, `~/.local/bin/antigravity` and `~/.local/share/applications/antigravity.desktop`.
    - Windows: **Settings → Apps → Antigravity → Uninstall**.
    - macOS: drag Antigravity to the Trash.
-4. **Camera tuning (Linux):** run `python3 ~/.local/share/antigravity-setup/camera_tune.py reset`. Then delete `/etc/udev/rules.d/70-camera-tune.rules` (with `sudo`), `~/.config/systemd/user/camera-tune*` and `~/.config/camera-tune`.
+4. **Camera tuning:**
+   - Linux: run `python3 ~/.local/share/antigravity-setup/camera_tune.py reset`. Then delete `/etc/udev/rules.d/70-camera-tune.rules` (with `sudo`), `~/.config/systemd/user/camera-tune*` and `~/.config/camera-tune`.
+   - macOS: run `python3 ~/Library/Application\ Support/antigravity-setup/camera_tune.py reset`, then `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/org.physical-ai.camera-tune.plist`, and delete that file and `~/.config/camera-tune`.
 5. **Setup files:** delete the `antigravity-setup` folder shown above.
 
 ### Tested on
@@ -204,8 +214,9 @@ If you already had the Robotics plugin, the old copy is kept in `~/.gemini/confi
 | --- | --- |
 | Linux: Ubuntu 22.04 and 24.04 (x64), including brand-new installs | ✅ Tested |
 | Camera tuning: Lenovo FHD Webcam with an SO-101 workspace (Ubuntu 22.04) | ✅ Tested |
+| Camera tuning on macOS | Not tested on a Mac yet |
 | Windows 10/11 | Not tested yet |
-| macOS | Not tested yet |
+| macOS | Install tested up to the add-on step; add-on copy not yet tested on a Mac |
 
 Tried it on something not yet tested? Please share how it went in an issue.
 

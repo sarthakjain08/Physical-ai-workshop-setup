@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Automatic camera tuning for robot vision (Linux, any USB/UVC camera).
+Automatic camera tuning for robot vision (Linux and macOS, any USB/UVC camera).
 
-Uses V4L2 controls (through `v4l2-ctl`) and measurements of real frames to make the
-picture consistent and detection-friendly:
+Uses the camera's UVC controls (Linux: V4L2 through `v4l2-ctl`; macOS: UVC requests over
+USB through libusb) and measurements of real frames to make the picture consistent and
+detection-friendly:
 
   * mains-light flicker: detects 50 Hz vs 60 Hz lighting and sets power_line_frequency,
   * exposure: fixed (not auto) and a whole multiple of the flicker period, so there are
@@ -14,16 +15,20 @@ picture consistent and detection-friendly:
     manufacturer's defaults, which are the most faithful colours.
 
 The result is saved as a profile per camera model and re-applied automatically whenever
-the camera is plugged in (see `install`).
+the camera is plugged in (see `install`). On macOS a small background helper (a launchd
+agent) re-applies it when the camera is plugged in, and again if an app resets it.
 
 Usage:
     python3 camera_tune.py list                 # cameras and whether they have a profile
     python3 camera_tune.py tune [--device /dev/video2]   # tune one or all cameras
     python3 camera_tune.py apply [--device /dev/video2] [--tune-missing]
     python3 camera_tune.py reset [--device /dev/video2]  # back to manufacturer defaults
-    python3 camera_tune.py install              # auto-apply on plug-in (asks for sudo once)
+    python3 camera_tune.py install              # auto-apply on plug-in (Linux: asks for sudo once)
 
-Tuning needs OpenCV + NumPy; if they are missing the script re-runs itself through `uv`.
+On macOS, devices are named like usb:046d:082d@1-2 (vendor:product@bus-port).
+
+Tuning needs OpenCV + NumPy (and on macOS pyusb + libusb); if they are missing the script
+re-runs itself through `uv`.
 Close apps that show the camera (Cheese, browser tabs, video calls) before tuning.
 """
 
@@ -38,6 +43,7 @@ import sys
 import time
 from pathlib import Path
 
+IS_MAC = sys.platform == "darwin"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "camera-tune"
 PROFILE_DIR = CONFIG_DIR / "profiles"
 TARGET_MEAN = 120           # mid-grey average brightness (0-255)
@@ -49,6 +55,8 @@ LOGIN_UNIT = "camera-tune-login.service"
 UDEV_RULE = "/etc/udev/rules.d/70-camera-tune.rules"
 UDEV_RULE_TEXT = ('ACTION=="add", SUBSYSTEM=="video4linux", ENV{ID_V4L_CAPABILITIES}=="*:capture:*", '
                   'TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="camera-tune@%k.service"\n')
+MAC_AGENT = "org.physical-ai.camera-tune"
+DEPENDENCIES = ["opencv-python-headless", "numpy"] + (["pyusb", "libusb-package"] if IS_MAC else [])
 
 
 def log(msg):
@@ -65,6 +73,8 @@ def v4l2(*args, check=True):
 
 def capture_devices():
     """Video nodes that can capture frames (skips metadata nodes)."""
+    if IS_MAC:
+        return sorted(uvc_devices())
     devs = []
     for dev in sorted(glob.glob("/dev/video*"), key=lambda d: int(re.sub(r"\D", "", d) or 0)):
         info = v4l2("-d", dev, "--info", check=False)
@@ -76,6 +86,8 @@ def capture_devices():
 
 def is_builtin(dev):
     """Laptop/monitor cameras report their USB port as 'fixed'; plug-in cameras as 'removable'."""
+    if IS_MAC:  # Apple's own cameras (FaceTime HD on Intel Macs, Studio Display) are left alone
+        return uvc(dev).vendor == 0x05AC
     try:
         node = Path(os.path.realpath(f"/sys/class/video4linux/{Path(dev).name}/device"))
         return (node.parent / "removable").read_text().strip() == "fixed"
@@ -90,6 +102,8 @@ def udev_props(dev):
 
 
 def camera_key(dev):
+    if IS_MAC:
+        return uvc(dev).key
     p = udev_props(dev)
     raw = "{}_{}_{}".format(p.get("ID_VENDOR_ID", "0000"), p.get("ID_MODEL_ID", "0000"),
                             p.get("ID_SERIAL_SHORT") or p.get("ID_SERIAL") or "noserial")
@@ -97,12 +111,16 @@ def camera_key(dev):
 
 
 def camera_name(dev):
+    if IS_MAC:
+        return uvc(dev).name
     p = udev_props(dev)
     return p.get("ID_V4L_PRODUCT") or p.get("ID_MODEL") or dev
 
 
 def read_controls(dev):
     """{name: {type, min, max, default, value, inactive}}"""
+    if IS_MAC:
+        return uvc(dev).read_controls()
     ctrls = {}
     for line in v4l2("-d", dev, "--list-ctrls").splitlines():
         m = re.match(r"\s*(\w+)\s+0x[0-9a-f]+\s+\((\w+)\)\s*:\s*(.*)", line)
@@ -119,6 +137,9 @@ def read_controls(dev):
 
 
 def set_ctrl(dev, **values):
+    if IS_MAC:
+        uvc(dev).set_controls(values)
+        return
     for name, val in values.items():
         v4l2("-d", dev, f"--set-ctrl={name}={int(val)}", check=False)
 
@@ -228,6 +249,8 @@ class PipeWireCamera:
 
 
 def open_camera(dev):
+    if IS_MAC:
+        return MacCamera(dev)
     try:
         return Camera(dev)
     except RuntimeError as direct_error:
@@ -269,6 +292,289 @@ def colour_ratios(cam, frame):
     m = g >= np.percentile(g, 85)
     b, gg, r = (float(frame[:, :, i][m].astype(np.float32).mean()) for i in range(3))
     return b / max(gg, 1.0), r / max(gg, 1.0)
+
+
+# ------------------------------------------------------------------ macOS: UVC controls over USB
+# macOS has no V4L2, so the same controls are reached with standard UVC class requests on the
+# camera's control pipe (libusb). Only the pipe is used: the camera stays with macOS's own
+# driver, so apps keep working and no administrator rights are needed. Controls get the V4L2
+# names used everywhere else in this file, so the tuning steps are shared.
+UVC_SET_CUR, UVC_GET_CUR, UVC_GET_MIN, UVC_GET_MAX = 0x01, 0x81, 0x82, 0x83
+UVC_GET_RES, UVC_GET_DEF = 0x84, 0x87
+# name: (unit, selector, size in bytes, signed, type)   (UVC 1.1, tables A-12 and A-13)
+UVC_CONTROLS = {
+    "auto_exposure": ("ct", 0x02, 1, False, "menu"),
+    "exposure_dynamic_framerate": ("ct", 0x03, 1, False, "bool"),
+    "exposure_time_absolute": ("ct", 0x04, 4, False, "int"),  # 100 µs units, as in V4L2
+    "backlight_compensation": ("pu", 0x01, 2, False, "int"),
+    "brightness": ("pu", 0x02, 2, True, "int"),
+    "contrast": ("pu", 0x03, 2, False, "int"),
+    "gain": ("pu", 0x04, 2, False, "int"),
+    "power_line_frequency": ("pu", 0x05, 1, False, "menu"),  # 0 off, 1 50 Hz, 2 60 Hz, 3 auto
+    "hue": ("pu", 0x06, 2, True, "int"),
+    "saturation": ("pu", 0x07, 2, False, "int"),
+    "sharpness": ("pu", 0x08, 2, False, "int"),
+    "gamma": ("pu", 0x09, 2, False, "int"),
+    "white_balance_temperature": ("pu", 0x0A, 2, False, "int"),
+    "white_balance_automatic": ("pu", 0x0B, 1, False, "bool"),
+}
+# auto_exposure: V4L2 menu value <-> UVC mode bit (1 manual, 2 auto, 4 shutter prio, 8 aperture prio)
+V4L2_TO_UVC_AE = {0: 2, 1: 1, 2: 4, 3: 8}
+UVC_TO_V4L2_AE = {v: k for k, v in V4L2_TO_UVC_AE.items()}
+_UVC = {}  # device id -> UvcDevice
+
+
+def usb_backend():
+    try:
+        import libusb_package  # noqa: PLC0415  (libusb bundled in the wheel)
+        return libusb_package.get_libusb1_backend()
+    except ImportError:
+        import usb.backend.libusb1  # noqa: PLC0415  (a system libusb, e.g. from Homebrew)
+        return usb.backend.libusb1.get_backend()
+
+
+def uvc_units(usbdev):
+    """(VideoControl interface number, camera terminal id, processing unit id) or None."""
+    try:
+        cfg = usbdev[0]
+    except Exception:  # noqa: BLE001
+        return None
+    for intf in cfg:
+        if intf.bInterfaceClass != 0x0E or intf.bInterfaceSubClass != 0x01:
+            continue
+        extra, ct, pu, i = bytes(intf.extra_descriptors or b""), None, None, 0
+        while i + 3 <= len(extra) and extra[i] >= 3:
+            length, kind, sub = extra[i], extra[i + 1], extra[i + 2]
+            if kind == 0x24 and sub == 0x02 and length >= 8 and extra[i + 4:i + 6] == b"\x01\x02":
+                ct = extra[i + 3]  # input terminal of type ITT_CAMERA (0x0201)
+            elif kind == 0x24 and sub == 0x05 and length >= 4:
+                pu = extra[i + 3]
+            i += length
+        if ct is not None or pu is not None:
+            return intf.bInterfaceNumber, ct, pu
+    return None
+
+
+class UvcDevice:
+    def __init__(self, usbdev, units):
+        self.dev, (self.intf, self.ct, self.pu) = usbdev, units
+        self.vendor, self.product = usbdev.idVendor, usbdev.idProduct
+        self.address = usbdev.address
+        self._strings = None
+        self.ae_modes = None  # UVC bitmap of supported auto_exposure modes
+
+    def _string(self, index):
+        import usb.util  # noqa: PLC0415
+        try:
+            return usb.util.get_string(self.dev, index) if index else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _names(self):
+        if self._strings is None:
+            self._strings = (self._string(self.dev.iProduct), self._string(self.dev.iSerialNumber))
+        return self._strings
+
+    @property
+    def name(self):
+        return self._names()[0] or mac_camera_names().get((self.vendor, self.product)) or "USB camera"
+
+    @property
+    def key(self):
+        raw = f"{self.vendor:04x}_{self.product:04x}_{self._names()[1] or 'noserial'}"
+        return re.sub(r"[^A-Za-z0-9_.-]", "_", raw)
+
+    def _transfer(self, request, name, data=None):
+        """One UVC class request to the camera's VideoControl interface (no interface claim)."""
+        from array import array  # noqa: PLC0415
+        unit, selector, size, _, _ = UVC_CONTROLS[name]
+        unit_id = self.ct if unit == "ct" else self.pu
+        if unit_id is None:
+            raise RuntimeError(f"{name} is not available")
+        ctx = self.dev._ctx  # pyusb's own ctrl_transfer would claim the interface, which macOS refuses
+        ctx.managed_open()
+        index = (unit_id << 8) | self.intf
+        if request == UVC_SET_CUR:
+            return ctx.backend.ctrl_transfer(ctx.handle, 0x21, request, selector << 8, index,
+                                             array("B", data), 1000)
+        buf = array("B", bytes(size))
+        n = ctx.backend.ctrl_transfer(ctx.handle, 0xA1, request, selector << 8, index, buf, 1000)
+        return bytes(buf[:n])
+
+    def get(self, request, name):
+        _, _, size, signed, _ = UVC_CONTROLS[name]
+        raw = self._transfer(request, name)
+        value = int.from_bytes(raw[:size], "little", signed=signed)
+        if name == "auto_exposure" and request in (UVC_GET_CUR, UVC_GET_DEF):
+            value = UVC_TO_V4L2_AE.get(value, 3)
+        return value
+
+    def set(self, name, value):
+        _, _, size, signed, _ = UVC_CONTROLS[name]
+        if name == "auto_exposure":
+            mode = V4L2_TO_UVC_AE.get(int(value), 8)
+            supported = self.ae_modes or 0
+            if supported and not supported & mode:  # automatic: aperture priority or full auto
+                mode = next((m for m in ((8, 2) if mode in (2, 8) else (mode,)) if supported & m), mode)
+            value = mode
+        self._transfer(UVC_SET_CUR, name, int(value).to_bytes(size, "little", signed=signed))
+
+    def read_controls(self):
+        ctrls = {}
+        for name, (_, _, _, _, typ) in UVC_CONTROLS.items():
+            try:
+                c = {"type": typ, "inactive": False, "value": self.get(UVC_GET_CUR, name)}
+            except Exception:  # noqa: BLE001  (the camera does not have this control)
+                continue
+            requests = [("default", UVC_GET_DEF)]
+            if typ == "int":
+                requests += [("min", UVC_GET_MIN), ("max", UVC_GET_MAX), ("step", UVC_GET_RES)]
+            for key, request in requests:
+                try:
+                    c[key] = self.get(request, name)
+                except Exception:  # noqa: BLE001
+                    pass
+            if typ == "bool":
+                c.update(min=0, max=1)
+            if name == "auto_exposure":
+                try:
+                    self.ae_modes = self._transfer(UVC_GET_RES, name)[0]
+                except Exception:  # noqa: BLE001
+                    self.ae_modes = None
+                c.update(min=0, max=3)
+            ctrls[name] = c
+        return ctrls
+
+    def set_controls(self, values):
+        if "auto_exposure" in values and self.ae_modes is None:
+            try:
+                self.ae_modes = self._transfer(UVC_GET_RES, "auto_exposure")[0]
+            except Exception:  # noqa: BLE001
+                self.ae_modes = 0
+        for name, value in values.items():
+            if name in UVC_CONTROLS:
+                try:
+                    self.set(name, value)
+                except Exception:  # noqa: BLE001  (like v4l2-ctl: skip what the camera refuses)
+                    pass
+
+
+def uvc_devices():
+    """{device id: UvcDevice} for the UVC cameras on USB right now."""
+    import usb.core  # noqa: PLC0415
+    found = {}
+    for d in usb.core.find(find_all=True, backend=usb_backend()):
+        try:
+            ports = d.port_numbers
+        except Exception:  # noqa: BLE001
+            ports = None
+        dev_id = (f"usb:{d.idVendor:04x}:{d.idProduct:04x}@{d.bus}-"
+                  + (".".join(map(str, ports)) if ports else f"a{d.address}"))
+        old = _UVC.get(dev_id)
+        if old and old.address == d.address:
+            found[dev_id] = old
+            continue
+        units = uvc_units(d)
+        if units:
+            found[dev_id] = UvcDevice(d, units)
+    _UVC.clear()
+    _UVC.update(found)
+    return found
+
+
+def uvc(dev):
+    if dev not in _UVC:
+        uvc_devices()
+    if dev not in _UVC:
+        raise RuntimeError(f"camera {dev} not found (unplugged?). See: camera_tune.py list")
+    return _UVC[dev]
+
+
+def mac_cameras():
+    """Cameras as AVFoundation (and so OpenCV) sees them: [(name, vendor, product)], in order."""
+    try:
+        out = subprocess.run(["system_profiler", "SPCameraDataType", "-json"], capture_output=True,
+                             text=True, timeout=30).stdout
+        items = json.loads(out).get("SPCameraDataType", [])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    cams = []
+    for it in items:
+        m = re.search(r"VendorID_(\d+) ProductID_(\d+)", it.get("spcamera_model-id", ""))
+        cams.append((it.get("_name", "camera"), int(m.group(1)) if m else None, int(m.group(2)) if m else None))
+    return cams
+
+
+def mac_camera_names():
+    return {(v, p): n for n, v, p in mac_cameras() if v is not None}
+
+
+_PERMISSION_ASKED = []
+
+
+class MacCamera(Camera):
+    """Frames through AVFoundation. OpenCV only knows cameras by number, so the number that
+    belongs to this USB camera is confirmed by changing its brightness and watching the picture."""
+
+    def __init__(self, dev):  # noqa: PLR0912
+        import cv2  # noqa: PLC0415
+        self.cv2, self.cap = cv2, None
+        u = uvc(dev)
+        cams = mac_cameras()
+        same_model = [i for i, (_, v, p) in enumerate(cams) if (v, p) == (u.vendor, u.product)]
+        others = [i for i in range(len(cams) or 4) if i not in same_model]
+        for idx in same_model + others:
+            cap = self._open(idx)
+            if cap is None:
+                continue
+            match = self._responds(dev, cap)
+            if match or (match is None and len(same_model) == 1 and idx == same_model[0]):
+                self.cap = cap
+                return
+            cap.release()
+        raise RuntimeError(f"{dev} could not be opened. Close apps that use the camera (Photo Booth, "
+                           "FaceTime, browser tabs, video calls). If macOS asked about camera access, allow it "
+                           "in System Settings > Privacy & Security > Camera (for Terminal), then try again.")
+
+    def _open(self, idx):
+        """Open camera number idx. The very first open may wait (~30 s) while macOS asks the
+        user whether Terminal may use the camera; later ones try once."""
+        cv2 = self.cv2
+        first = not _PERMISSION_ASKED
+        _PERMISSION_ASKED.append(True)
+        for attempt in range(16 if first else 1):
+            cap = cv2.VideoCapture(idx, cv2.CAP_AVFOUNDATION)
+            if cap.isOpened():
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAPTURE_SIZE[0])
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAPTURE_SIZE[1])
+                for _ in range(10):
+                    if cap.read()[0]:
+                        return cap
+                    time.sleep(0.2)
+            cap.release()
+            if first and attempt == 0:
+                log("    If macOS asks whether Terminal may use the camera, click OK / Allow.")
+            if first:
+                time.sleep(2)
+        return None
+
+    def _responds(self, dev, cap):
+        """True/False: does the picture react to this camera's brightness? None: cannot tell."""
+        b = read_controls(dev).get("brightness")
+        if not b or "min" not in b or "max" not in b or b["max"] <= b["min"]:
+            return None
+        self.cap = cap
+        try:
+            set_ctrl(dev, brightness=b["min"])
+            low = gray_stats(self, self.frames(1, settle=8)[0])[0]
+            set_ctrl(dev, brightness=b["max"])
+            high = gray_stats(self, self.frames(1, settle=8)[0])[0]
+        except RuntimeError:
+            return False
+        finally:
+            set_ctrl(dev, brightness=b["value"])
+            self.cap = None
+        return high - low > 15
 
 
 # ------------------------------------------------------------------ tuning steps
@@ -416,8 +722,28 @@ def tune_white_balance(dev, cam, ctrls):
     return {"white_balance_automatic": 1}
 
 
+TUNING_MARKER = CONFIG_DIR / ".tuning-active"
+
+
+def mark_tuning(active):
+    """While a camera is being measured, the macOS background helper must not re-apply settings."""
+    if active:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        TUNING_MARKER.write_text(str(os.getpid()))
+    else:
+        TUNING_MARKER.unlink(missing_ok=True)
+
+
 def tune(dev):
     log(f"\n==> Tuning {camera_name(dev)} ({dev})")
+    mark_tuning(True)
+    try:
+        return _tune(dev)
+    finally:
+        mark_tuning(False)
+
+
+def _tune(dev):
     ctrls = read_controls(dev)
     values = reset_defaults(dev, ctrls)
     cam = open_camera(dev)
@@ -463,20 +789,31 @@ def tune(dev):
 
 
 # ------------------------------------------------------------------ commands
+def uv_command():
+    """`uv run` with OpenCV + NumPy (+ pyusb and libusb on macOS), ready to run a Python script."""
+    uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+    if not Path(uv).exists():
+        return None
+    cmd = [uv, "run", "--quiet", "--no-project", "--python", "3.12"]
+    for dep in DEPENDENCIES:
+        cmd += ["--with", dep]
+    return cmd + ["python"]
+
+
 def ensure_cv():
-    """Re-run through uv with OpenCV + NumPy when they are not importable."""
-    probe = subprocess.run([sys.executable, "-c", "import cv2, numpy"], capture_output=True)
+    """Re-run through uv with OpenCV + NumPy (+ USB access on macOS) when they are not importable."""
+    modules = "cv2, numpy" + (", usb, libusb_package" if IS_MAC else "")
+    probe = subprocess.run([sys.executable, "-c", f"import {modules}"], capture_output=True)
     if probe.returncode == 0:
         return
     if os.environ.get("CAMERA_TUNE_UV"):
         sys.exit("OpenCV could not be loaded even through uv.")
-    uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
-    if not Path(uv).exists():
-        sys.exit("Tuning needs OpenCV. Install uv (https://docs.astral.sh/uv/) or: pip install opencv-python-headless")
+    uv = uv_command()
+    if not uv:
+        sys.exit("Tuning needs OpenCV. Install uv (https://docs.astral.sh/uv/) or: pip install "
+                 + " ".join(DEPENDENCIES))
     env = dict(os.environ, CAMERA_TUNE_UV="1")
-    cmd = [uv, "run", "--quiet", "--no-project", "--python", "3.12", "--with", "opencv-python-headless",
-           "--with", "numpy", "python", os.path.abspath(__file__)] + sys.argv[1:]
-    sys.exit(subprocess.run(cmd, env=env).returncode)
+    sys.exit(subprocess.run(uv + [os.path.abspath(__file__)] + sys.argv[1:], env=env).returncode)
 
 
 def selected(args, include_builtin=True):
@@ -507,13 +844,15 @@ def cmd_tune(args):
     return 1 if failed else 0
 
 
-def setup_running():
-    """setup.py is handling cameras right now (it tunes them itself)."""
-    marker = CONFIG_DIR / ".setup-active"
-    try:
-        return time.time() - marker.stat().st_mtime < 15 * 60
-    except OSError:
-        return False
+def setup_running(markers=(".setup-active",)):
+    """setup.py (or a tuning run) is handling cameras right now."""
+    for name in markers:
+        try:
+            if time.time() - (CONFIG_DIR / name).stat().st_mtime < 15 * 60:
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def cmd_apply(args):
@@ -554,6 +893,14 @@ def adapt_brightness(dev, profile, prof_path):
     if "exposure_time_absolute" not in ctrls or profile["controls"].get("auto_exposure") != 1:
         return
     time.sleep(1)  # let a freshly plugged camera start up
+    mark_tuning(True)
+    try:
+        _adapt_brightness(dev, profile, prof_path, ctrls)
+    finally:
+        mark_tuning(False)
+
+
+def _adapt_brightness(dev, profile, prof_path, ctrls):
     cam = open_camera(dev)
     try:
         mean, _ = gray_stats(cam, cam.frames(1, settle=10)[0])
@@ -599,8 +946,84 @@ def admin_prefix():
     return None
 
 
+def profile_drifted(dev, controls):
+    """Did something (macOS, or an app opening the camera) change the tuned exposure or colour?"""
+    keys = [k for k in ("auto_exposure", "exposure_time_absolute", "gain", "white_balance_automatic")
+            if k in controls]
+    try:
+        current = read_controls(dev)
+    except Exception:  # noqa: BLE001
+        return False
+    return any(k in current and current[k]["value"] != controls[k] for k in keys)
+
+
+def cmd_watch(args):
+    """macOS background helper (launchd agent): apply the saved tuning whenever a tuned camera is
+    plugged in, and again if an app or macOS resets it. Only reads USB, so it is light."""
+    checked = {}
+    while True:
+        if setup_running((".setup-active", TUNING_MARKER.name)):
+            time.sleep(3)
+            continue
+        try:
+            devs = capture_devices()
+        except Exception as e:  # noqa: BLE001
+            log(f"could not list cameras: {e}")
+            devs = []
+        for dev in devs:
+            if time.time() - checked.get(dev, 0) < 5:
+                continue
+            new = dev not in checked
+            checked[dev] = time.time()
+            try:
+                prof = PROFILE_DIR / f"{camera_key(dev)}.json"
+                if not prof.exists():
+                    continue
+                controls = json.loads(prof.read_text())["controls"]
+                if new or profile_drifted(dev, controls):
+                    apply_values(dev, controls)
+                    log(f"{time.strftime('%H:%M:%S')} {dev}: applied {prof.name}"
+                        + ("" if new else " (it had been changed)"))
+            except Exception as e:  # noqa: BLE001
+                log(f"{dev}: {e}")
+        for dev in [d for d in checked if d not in devs]:
+            del checked[dev]
+        time.sleep(3)
+
+
+def mac_install(args):
+    """launchd agent that runs `watch` from login onwards (no administrator rights needed)."""
+    uv = uv_command()
+    if not uv:
+        log("uv is needed for automatic camera tuning (https://docs.astral.sh/uv/).")
+        return 1
+    import plistlib  # noqa: PLC0415
+    agents = Path.home() / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True, exist_ok=True)
+    plist = agents / f"{MAC_AGENT}.plist"
+    logs = Path.home() / "Library" / "Logs" / "camera-tune.log"
+    plist.write_bytes(plistlib.dumps({
+        "Label": MAC_AGENT,
+        "ProgramArguments": uv + [str(Path(__file__).resolve()), "watch"],
+        "EnvironmentVariables": {"CAMERA_TUNE_UV": "1",
+                                 "PATH": f"{Path(uv[0]).parent}:/usr/local/bin:/usr/bin:/bin"},
+        "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 30, "ProcessType": "Background",
+        "StandardOutPath": str(logs), "StandardErrorPath": str(logs),
+    }))
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", domain, str(plist)], capture_output=True)
+    res = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+    if res.returncode != 0:
+        log(f"Could not start the background helper: {res.stderr.strip()}")
+        return 1
+    log("Camera tuning will be applied automatically when a camera is plugged in and at login.")
+    return 0
+
+
 def cmd_install(args):
     """Apply profiles automatically on plug-in and at login (user service + one udev rule)."""
+    if IS_MAC:
+        return mac_install(args)
     script = Path(__file__).resolve()
     units = Path.home() / ".config/systemd/user"
     units.mkdir(parents=True, exist_ok=True)
@@ -637,9 +1060,9 @@ def cmd_install(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Tune USB cameras for robot vision (Linux, V4L2).")
+    ap = argparse.ArgumentParser(description="Tune USB cameras for robot vision (Linux and macOS).")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("list", "tune", "apply", "reset", "install", "rule"):
+    for name in ("list", "tune", "apply", "reset", "install", "rule", "watch"):
         p = sub.add_parser(name)
         if name in ("tune", "apply", "reset"):
             p.add_argument("--device", help="e.g. /dev/video2 (default: all cameras)")
@@ -651,15 +1074,20 @@ def main():
             p.add_argument("--adapt", action="store_true",
                            help="re-adjust exposure if the lighting changed since tuning")
     args = ap.parse_args()
-    if not sys.platform.startswith("linux"):
-        sys.exit("Camera tuning uses V4L2 and works on Linux only.")
+    if not (sys.platform.startswith("linux") or IS_MAC):
+        sys.exit("Camera tuning works on Linux and macOS only.")
     if args.cmd == "rule":  # the udev rule text, for setup.py's single administrator step
-        sys.stdout.write(UDEV_RULE_TEXT)
+        sys.stdout.write("" if IS_MAC else UDEV_RULE_TEXT)
         return 0
-    if not shutil.which("v4l2-ctl"):
+    if IS_MAC:
+        if args.cmd != "install":
+            ensure_cv()  # USB access (pyusb + libusb) comes from the same uv environment
+    elif args.cmd == "watch":
+        sys.exit("watch is the macOS background helper; Linux uses udev and systemd (see install).")
+    elif not shutil.which("v4l2-ctl"):
         sys.exit("v4l2-ctl is missing. Install it with:  sudo apt install v4l-utils")
-    return {"list": cmd_list, "tune": cmd_tune, "apply": cmd_apply,
-            "reset": cmd_reset, "install": cmd_install}[args.cmd](args)
+    return {"list": cmd_list, "tune": cmd_tune, "apply": cmd_apply, "reset": cmd_reset,
+            "install": cmd_install, "watch": cmd_watch}[args.cmd](args)
 
 
 if __name__ == "__main__":
