@@ -24,8 +24,11 @@ Useful options:
     --no-launch       do not start Antigravity at the end
     --restore-addon   remove the add-on again (restores the original app files)
 
-Nothing needs admin rights except, on macOS, copying the app into /Applications
-(it falls back to ~/Applications). Everything the script downloads comes from the
+On Linux, anything that needs admin rights (missing system packages, udev rules for
+cameras / robot arms, the app's sandbox helper) is collected into one small script that
+setup runs with sudo, which asks for your password once. If no password is given, the
+command is shown at the end to run yourself. On macOS copying the app into /Applications
+may need admin rights (it falls back to ~/Applications). Everything the script downloads comes from the
 official sources: antigravity.google / storage.googleapis.com, nodejs.org,
 astral.sh (uv) and github.com.
 """
@@ -887,6 +890,14 @@ def check_https(args):
         return
     if IS_LINUX and linux_package_manager():
         pm = linux_package_manager()
+        say("    Security certificates are missing; installing them (package: ca-certificates).")
+        script = write_finish_script(tools_dir(), ["install security certificates (ca-certificates)"],
+                                     install_commands(pm, ["ca-certificates"]), False, name="certificates.sh")
+        done = run_as_admin(script)
+        script.unlink(missing_ok=True)
+        if done:
+            ok("Security certificates installed")
+            return
         cmd = " && ".join(install_commands(pm, ["ca-certificates"])[1:]).replace("apt-get", "sudo apt-get")
         raise SetupError("Your system is missing the security certificates needed for secure downloads.\n"
                          f"        Run this command, then run setup again:\n\n            {cmd}\n")
@@ -960,31 +971,52 @@ FINISH_SCRIPT_NAME = "finish-setup.sh"
 
 
 def queue_admin(reasons, commands, app_blocked=False):
-    """Setup never asks for a password. Steps that need administrator rights are collected
-    into one small script; at the end the user gets a single command to run it themselves."""
+    """Steps that need administrator rights and could not be done during setup (no password
+    given, no sudo, no terminal). At the end the user gets a single command to run them."""
     ADMIN["reasons"] += reasons
     ADMIN["commands"] += commands
     ADMIN["app_blocked"] = ADMIN["app_blocked"] or app_blocked
 
 
-def write_finish_script(tools):
+def write_finish_script(tools, reasons, commands, camera_rule, name=FINISH_SCRIPT_NAME):
     lines = ["#!/bin/sh",
              "# Finishes the Physical AI workshop setup. Written by setup.py; run it with:",
-             f"#     sudo sh {tools / FINISH_SCRIPT_NAME}",
+             f"#     sudo sh {tools / name}",
              "# It only does the following:"]
-    lines += [f"#   - {r}" for r in ADMIN["reasons"]]
+    lines += [f"#   - {r}" for r in reasons]
     lines += ["set -e", ""]
-    if any("/etc/udev/rules.d" in c for c in ADMIN["commands"]):
+    if any("/etc/udev/rules.d" in c for c in commands):
         lines.append("mkdir -p /etc/udev/rules.d")
-    lines += ADMIN["commands"]
-    if ADMIN["camera_rule"]:
+    lines += commands
+    if camera_rule:
         lines += ["# Tune cameras that are already plugged in (runs in your own session, not as root).",
                   "udevadm trigger --action=add --subsystem-match=video4linux || true"]
     lines += ["", 'echo "Done. The Physical AI workshop setup is complete."', ""]
-    path = tools / FINISH_SCRIPT_NAME
+    path = tools / name
     path.write_text("\n".join(lines))
     path.chmod(0o644)
     return path
+
+
+def run_as_admin(script):
+    """Run `script` as root now, letting sudo ask for the password in this terminal.
+    Returns True if it ran successfully."""
+    if os.geteuid() == 0:
+        cmd = ["sh", str(script)]
+    elif shutil.which("sudo"):
+        cmd = ["sudo", "-p", "    Password for %u: ", "sh", str(script)]
+        if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
+            if not sys.stdin.isatty():
+                return False  # no terminal to type a password into
+            say("    Setup needs your computer password for this (the one you use to log in).")
+            say("    Nothing appears on the screen while you type it; that is normal. Press Enter when done.")
+    else:
+        return False
+    try:
+        return subprocess.run(cmd).returncode == 0
+    except KeyboardInterrupt:
+        say("")
+        return False
 
 
 def linux_checks():
@@ -1050,7 +1082,7 @@ def linux_admin_step(args, app_root, camera_rule):
         reasons.append("install from your system's official software sources: " + ", ".join(missing))
         commands += install_commands(pm, packages)
 
-    rules_changed = False
+    rules_changed = camera_rule_added = False
     if args.robot_arm and not serial_access_ok():
         reasons.append("let you use USB robot arms right away, without logging out "
                        f"(adds {SERIAL_RULE_FILE})")
@@ -1064,7 +1096,7 @@ def linux_admin_step(args, app_root, camera_rule):
         if current != camera_rule:
             reasons.append(f"tune cameras automatically when they are plugged in (adds {CAMERA_RULE_FILE})")
             commands.append(f"cat > {CAMERA_RULE_FILE} <<'RULE_EOF'\n{camera_rule}RULE_EOF")
-            ADMIN["camera_rule"] = True
+            camera_rule_added = True
             rules_changed = True
     if rules_changed:
         commands.append("udevadm control --reload-rules || true")
@@ -1081,7 +1113,15 @@ def linux_admin_step(args, app_root, camera_rule):
         return
     for r in reasons:
         say(f"    Needs administrator rights: {r}")
-    say("    (You'll get one command to run for this at the end. Setup itself never asks for a password.)")
+    # Cameras are tuned by setup itself a few steps later, so no udev trigger when run now.
+    script = write_finish_script(tools_dir(), reasons, commands, camera_rule=False, name="system-step.sh")
+    done = run_as_admin(script)
+    script.unlink(missing_ok=True)
+    if done:
+        ok("System settings and packages are in place")
+        return
+    warn("This was not done now. You'll get one command to run for it at the end.")
+    ADMIN["camera_rule"] = ADMIN["camera_rule"] or camera_rule_added
     queue_admin(reasons, commands, app_blocked=bool(missing_libs or sandbox))
 
 
@@ -1299,18 +1339,19 @@ def setup_cameras(args, tools, uv):
     if not target.exists():
         return
     py = [sys.executable, str(target)]
-    if not shutil.which("v4l2-ctl"):
-        # Needs v4l-utils from the final command; the camera is tuned automatically right after it.
-        subprocess.run(py + ["install", "--no-rule"], capture_output=True)
-        say("    Cameras will be tuned automatically after you run the final command below.")
-        return
     env = dict(os.environ)
     if uv:
         env["PATH"] = os.pathsep.join([str(Path(uv).parent), env.get("PATH", "")])
-        # Download OpenCV now, so tuning a newly plugged-in camera later works offline.
+        # Download OpenCV now, so tuning a newly plugged-in camera later works offline and
+        # does not have to download it silently in the background.
         subprocess.run([str(uv), "run", "--quiet", "--no-project", "--python", "3.12",
                         "--with", "opencv-python-headless", "--with", "numpy", "python", "-c", "import cv2"],
                        env=env, capture_output=True)
+    if not shutil.which("v4l2-ctl"):
+        # Needs v4l-utils from the final command; the camera is tuned automatically right after it.
+        subprocess.run(py + ["install", "--no-rule"], env=env, capture_output=True)
+        say("    Cameras will be tuned automatically after you run the final command below.")
+        return
 
     # While setup handles cameras, the plug-in rule must not tune the same camera at once.
     busy = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "camera-tune" / ".setup-active"
@@ -1472,7 +1513,7 @@ In Antigravity:
         say(f"  * {msg}")
     say("=" * 70)
     if ADMIN["commands"]:
-        script = write_finish_script(tools)
+        script = write_finish_script(tools, ADMIN["reasons"], ADMIN["commands"], ADMIN["camera_rule"])
         say("\nONE LAST STEP: copy this command into the terminal and press Enter.")
         say("It asks for your computer password, because it changes system settings.\n")
         say(f"    sudo sh {script}\n")

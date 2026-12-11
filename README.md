@@ -19,7 +19,7 @@ Get your computer ready for the Physical AI workshop with **one command**.
    wget -qO- https://raw.githubusercontent.com/sarthakjain08/Physical-ai-workshop-setup/main/install.sh | sh
    ```
 
-3. **If it shows "ONE LAST STEP" at the end,** copy the `sudo sh …` command it shows, paste it and press Enter. It asks for your computer password. This only appears when your computer is missing something (setup lists exactly what), and setup itself never asks for your password.
+3. **Type your computer password if setup asks for it.** This only happens when your computer is missing something (setup lists exactly what first). Nothing appears on the screen while you type the password; that's normal, just press Enter.
 
 If you have more than one USB camera, setup asks you to unplug and replug the one that looks at your workspace, so it knows which one to tune.
 
@@ -55,7 +55,7 @@ Then Antigravity opens by itself. **Sign in with your Google account**, and you'
 
 **Good to know**
 - **Save your work in Antigravity first** if it's open. Setup will ask before closing it.
-- **Setup checks your computer first.** Anything that needs your password goes into the one final command, which you run yourself. You can read it first with the `cat` command that setup shows.
+- **Setup checks your computer first.** Anything that needs your password is done in one go, so you're asked at most once. If you skip it (press `Ctrl` + `C` at the password question), setup still finishes the rest and shows a single `sudo sh …` command to run later.
 - **Cameras plugged in later** are tuned automatically the moment you connect them.
 - **If something fails,** run the same command again. It's always safe and picks up where it left off.
 
