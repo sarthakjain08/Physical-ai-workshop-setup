@@ -362,7 +362,26 @@ def tune_exposure(dev, cam, ctrls, hz):
         gain = max(gmin, int(gain * 0.8))
         mean, clipped = measure(exp, gain)
     log(f"    exposure {exp / 10:.1f} ms, gain {gain}: brightness {mean:.0f}/255, clipped {clipped:.1f}%")
-    return exp, gain
+    return exp, gain, mean
+
+
+def camera_auto_is_better(dev, cam, manual_mean):
+    """Some cheap cameras (often small wrist cameras) barely respond to manual exposure and gain.
+    If manual settings cannot reach a good brightness, try the camera's own automatic exposure
+    and keep whichever is closer to the target. Leaves the camera in the chosen mode."""
+    if manual_mean >= 0.8 * TARGET_MEAN:
+        return False
+    manual = {k: read_controls(dev)[k]["value"] for k in ("exposure_time_absolute", "gain")
+              if k in read_controls(dev)}
+    set_ctrl(dev, auto_exposure=3)
+    time.sleep(1.5)
+    auto_mean, clipped = gray_stats(cam, cam.frames(1, settle=30)[0])
+    if abs(auto_mean - TARGET_MEAN) < abs(manual_mean - TARGET_MEAN):
+        log(f"    this camera's manual exposure is too weak (best {manual_mean:.0f}/255); "
+            f"using its automatic exposure instead: brightness {auto_mean:.0f}/255, clipped {clipped:.1f}%")
+        return True
+    set_ctrl(dev, auto_exposure=1, **manual)
+    return False
 
 
 def tune_white_balance(dev, cam, ctrls):
@@ -420,10 +439,14 @@ def tune(dev):
             set_ctrl(dev, auto_exposure=1)
             if "exposure_dynamic_framerate" in ctrls:
                 values["exposure_dynamic_framerate"] = 0
-            exp, gain = tune_exposure(dev, cam, ctrls, hz)
-            values["exposure_time_absolute"] = exp
-            if "gain" in ctrls:
-                values["gain"] = gain
+            exp, gain, mean = tune_exposure(dev, cam, ctrls, hz)
+            if camera_auto_is_better(dev, cam, mean):
+                values["auto_exposure"] = 3
+                values.pop("exposure_dynamic_framerate", None)
+            else:
+                values["exposure_time_absolute"] = exp
+                if "gain" in ctrls:
+                    values["gain"] = gain
         else:
             log("    camera has no manual exposure; leaving exposure automatic")
         values.update(tune_white_balance(dev, cam, ctrls))
@@ -538,7 +561,14 @@ def adapt_brightness(dev, profile, prof_path):
             log(f"{dev}: brightness {mean:.0f}/255 is fine")
             return
         log(f"{dev}: brightness {mean:.0f}/255 is off (lighting changed); re-adjusting exposure")
-        exp, gain = tune_exposure(dev, cam, ctrls, profile.get("mains_hz", 50))
+        exp, gain, mean = tune_exposure(dev, cam, ctrls, profile.get("mains_hz", 50))
+        if camera_auto_is_better(dev, cam, mean):
+            for k in ("exposure_time_absolute", "gain", "exposure_dynamic_framerate"):
+                profile["controls"].pop(k, None)
+            profile["controls"]["auto_exposure"] = 3
+            profile["adjusted_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            prof_path.write_text(json.dumps(profile, indent=2) + "\n")
+            return
     finally:
         cam.release()
     profile["controls"]["exposure_time_absolute"] = exp
